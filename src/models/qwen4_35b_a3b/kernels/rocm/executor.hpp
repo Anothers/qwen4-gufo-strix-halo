@@ -1603,6 +1603,8 @@ private:
   bool RunLayerHook(Session& session, std::string* error_msg) const;
   void* hc_fused_state_{nullptr};       ///< HcMixQ8Fused's counters (zeroed)
   void* gdn_fused_state_{nullptr};      ///< GatedDeltaNet's fused-pass counters
+  void* gdn_batch_fused_state_{nullptr};  ///< GatedDeltaNetBatch's fused counters
+  mutable bool batch_mixer_rows_{false};
   void* router_fused_state_{nullptr};   ///< RouterFused's counters
   void* indexer_fused_state_{nullptr};  ///< IndexerDecodeFused's counters
 };

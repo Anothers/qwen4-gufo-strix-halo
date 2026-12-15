@@ -9291,7 +9291,7 @@ constexpr std::uint32_t kFusedWaves = kThreads / 32;
 constexpr std::uint32_t kFusedDownTiles = kFusedRank / kFusedWaves;
 constexpr std::uint32_t kFusedUnits = kFusedHidden / 32;
 constexpr std::uint32_t kFusedParts = kFusedHidden / kThreads;
-constexpr std::uint32_t kFusedMaxTokens = 8;
+constexpr std::uint32_t kFusedMaxTokens = 12;
 /// Most routed slots the fused MoE epilogue sums (MoeEpilogueKernel's
 /// unrolled route).
 constexpr std::uint32_t kFusedMoeSlots = 16;
@@ -9616,13 +9616,20 @@ __launch_bounds__(kThreads) __global__
     // The epilogue's operands: wave t's norm and inject weights.
     const std::uint32_t hidden = a.hidden;
     const std::uint32_t i = unit * 32 + lane;
-    float v[kFusedStreams];
+    constexpr unsigned kPerWave = (kTokens + kFusedWaves - 1) / kFusedWaves;
+    float vt[kPerWave][kFusedStreams];
     float wv[kFusedStreams][kFusedStreams];
     if (wave < kTokens) {
-      const float* x = a.xn + static_cast<std::size_t>(wave) * kFusedDim;
 #pragma unroll
-      for (std::uint32_t q = 0; q < kFusedStreams; ++q) {
-        v[q] = x[static_cast<std::size_t>(q) * hidden + i];
+      for (unsigned h = 0; h < kPerWave; ++h) {
+        const unsigned tw = wave + h * kFusedWaves;
+        if (tw >= kTokens)
+          break;
+        const float* x = a.xn + static_cast<std::size_t>(tw) * kFusedDim;
+#pragma unroll
+        for (std::uint32_t q = 0; q < kFusedStreams; ++q) {
+          vt[h][q] = x[static_cast<std::size_t>(q) * hidden + i];
+        }
       }
 #pragma unroll
       for (std::uint32_t o = 0; o < kFusedStreams; ++o) {
@@ -9695,19 +9702,38 @@ __launch_bounds__(kThreads) __global__
           if (lane == 0) {
             gate_s[0][s][e0 + r0 + r] = value;
           }
-        } else {
+        } else if constexpr (kTokens <= 8) {
           constexpr int kShift = 5 - FusedScatterLevels(kTokens);
           const float value = FusedScatterSum(sum, lane);
           const int t = lane >> kShift;
           if ((lane & ((1 << kShift) - 1)) == 0 && t < kTokens) {
             gate_s[t][s][e0 + r0 + r] = value;
           }
+        } else {
+          float lo8[8], hi8[8];
+#pragma unroll
+          for (int t = 0; t < 8; ++t) {
+            lo8[t] = sum[t];
+            hi8[t] = t + 8 < kTokens ? sum[t + 8] : 0.0f;
+          }
+          const float v_lo = FusedScatterSum(lo8, lane);
+          const float v_hi = FusedScatterSum(hi8, lane);
+          const int t = lane >> 2;
+          if ((lane & 3) == 0) {
+            gate_s[t][s][e0 + r0 + r] = v_lo;
+            if (t + 8 < kTokens)
+              gate_s[t + 8][s][e0 + r0 + r] = v_hi;
+          }
         }
       }
     }
     __syncthreads();
-    if (wave < kTokens) {
-      const std::uint32_t t = wave;
+#pragma unroll
+    for (unsigned h = 0; h < kPerWave; ++h) {
+      const std::uint32_t t = wave + h * kFusedWaves;
+      if (t >= kTokens)
+        break;
+      const float (&v)[kFusedStreams] = vt[h];
       float gv[kFusedStreams];
 #pragma unroll
       for (std::uint32_t q = 0; q < kFusedStreams; ++q) {
@@ -10030,7 +10056,7 @@ struct GdnFusedState {
 /// the recurrence blocks rebuild it from the ring instead, store their rows'
 /// keys, decays, betas and errors in the next ring slots and store no state
 /// rows unless the host flushes the chain.
-template<WeightType ab_type, unsigned ab_tokens>
+template<WeightType ab_type, unsigned ab_tokens, bool kBatch = false>
 __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     const void* ab_w, const float* ab_x, std::uint32_t ab_k, float* ab_out,
     const float* qkv, std::uint32_t qkv_stride, const float* z,
@@ -10039,7 +10065,9 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     float* conv_out, float* qn, float* kn, float* raw, float* state, float* out,
     void* out_q8_1, RollbackRows state_snapshots, RollbackRows conv_snapshots,
     std::uint32_t n_tokens, std::uint32_t k_heads, std::uint32_t v_heads,
-    float eps, GdnFusedState* st, GdnPending pending) {
+    float eps, GdnFusedState* st, GdnPending pending,
+    const GdnBatchItem* items = nullptr, std::uint32_t active = 0,
+    const float* out_base = nullptr) {
   constexpr std::uint32_t d = kGdnDim;
   constexpr std::uint32_t kWaves = kThreads / 32;
   // Uniform per launch: the host writes it before the pass.
@@ -10054,6 +10082,33 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
   std::uint32_t block = blockIdx.x;
   const std::uint32_t ab_blocks =
       ab_tokens != 0 ? (2 * v_heads + kWaves - 1) / kWaves : 0;
+  const float* conv_history = nullptr;
+  if constexpr (kBatch) {
+    static_assert(ab_tokens == 0);
+    if ((active & (1U << blockIdx.y)) == 0)
+      return;
+    const GdnBatchItem& item = items[blockIdx.y];
+    qkv = item.qkv;
+    z = item.z;
+    alpha_beta = item.alpha_beta;
+    conv_state = item.conv_state;
+    conv_out = item.conv_scratch;
+    qn = item.qn;
+    kn = item.kn;
+    raw = item.raw;
+    state = item.state;
+    if (out_q8_1 != nullptr)
+      out_q8_1 = static_cast<Q8_1Block*>(out_q8_1) + (item.out - out_base) / 32;
+    out = item.out;
+    state_snapshots = item.state_snapshots;
+    conv_snapshots = item.conv_snapshots;
+    n_tokens = item.n_tokens;
+    conv_history =
+        item.conv_history != nullptr ? item.conv_history : item.conv_state;
+    pending.ring = item.ring;
+    pending.chain = &item.chain;
+    st += blockIdx.y;
+  }
 
   if constexpr (ab_tokens != 0) {
     if (block < ab_blocks) {
@@ -10073,12 +10128,15 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
     const std::uint32_t c = block * kThreads + threadIdx.x;
     const float4 taps =
         *reinterpret_cast<const float4*>(conv_w + c * kSsmConvTaps);
-    const std::uint32_t conv_keep = keep != 0 ? keep
-                                    : pending.chain != nullptr
-                                        ? pending.chain->conv
-                                        : 0;
-    const float* history =
-        conv_keep != 0 ? pending.conv_rows->rows[conv_keep - 1] : conv_state;
+    const float* history = conv_history;
+    if constexpr (!kBatch) {
+      const std::uint32_t conv_keep = keep != 0 ? keep
+                                      : pending.chain != nullptr
+                                          ? pending.chain->conv
+                                          : 0;
+      history =
+          conv_keep != 0 ? pending.conv_rows->rows[conv_keep - 1] : conv_state;
+    }
     if (pending.tree != nullptr && pending.tree->active != 0) {
       const std::uint32_t p_nib = pending.tree->parent_nib;
       const float hist_reg[3] = {
@@ -10747,18 +10805,16 @@ std::size_t HcMixQ8FusedStateBytes() {
   return sizeof(HcFusedState);
 }
 
-template<int kTokens, std::uint32_t kHidden, std::uint32_t kRank>
+template<int kTokens, int kMaxTokens, std::uint32_t kHidden, std::uint32_t kRank>
 static void LaunchHcMixQ8Fused(const HcFusedMix& mix, HcFusedState* state,
                                std::uint32_t n_tokens, hipStream_t stream) {
   if (n_tokens == kTokens) {
-    // A block per down tile and mix unit, so every unit can load its
-    // weights early; the first blocks take the combine rows before units.
     hipLaunchKernelGGL((HcMixQ8FusedKernel<kTokens, kHidden, kRank>),
                        dim3(kRank / kFusedWaves + kHidden / 32), dim3(kThreads),
                        0, stream, mix, state);
-  } else if constexpr (kTokens < static_cast<int>(kFusedMaxTokens)) {
-    LaunchHcMixQ8Fused<kTokens + 1, kHidden, kRank>(mix, state, n_tokens,
-                                                    stream);
+  } else if constexpr (kTokens < kMaxTokens) {
+    LaunchHcMixQ8Fused<kTokens + 1, kMaxTokens, kHidden, kRank>(
+        mix, state, n_tokens, stream);
   }
 }
 
@@ -10776,11 +10832,12 @@ bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
     return false;
   }
   if (flash_next) {
-    LaunchHcMixQ8Fused<1, 2560, 320>(mix, static_cast<HcFusedState*>(state),
-                                     n_tokens, stream);
+    if (n_tokens > 8) return false;
+    LaunchHcMixQ8Fused<1, 8, 2560, 320>(mix, static_cast<HcFusedState*>(state),
+                                        n_tokens, stream);
   } else {
-    LaunchHcMixQ8Fused<1, 2048, 256>(mix, static_cast<HcFusedState*>(state),
-                                     n_tokens, stream);
+    LaunchHcMixQ8Fused<1, static_cast<int>(kFusedMaxTokens), 2048, 256>(
+        mix, static_cast<HcFusedState*>(state), n_tokens, stream);
   }
   return true;
 }
@@ -14009,7 +14066,8 @@ bool GatedDeltaNet(
           projection.out, qkv, qkv_stride, z, z_stride, alpha_beta, conv_w, a,
           dt, norm_w, conv_state, conv_scratch, qn, kn, raw, state, out,
           out_q8_1_rows, state_snapshots, conv_snapshots, n_tokens, k_heads,
-          v_heads, eps, static_cast<GdnFusedState*>(fused_state), pending);
+          v_heads, eps, static_cast<GdnFusedState*>(fused_state), pending,
+          nullptr, 0U, nullptr);
     };
     const auto launch_type = [&]<WeightType type>() {
       switch (n_tokens) {
@@ -14066,12 +14124,31 @@ bool GatedDeltaNetBatch(const GdnBatchItem* items, std::uint32_t count,
                         std::uint32_t qkv_stride, std::uint32_t z_stride,
                         const float* conv_w, const float* a, const float* dt,
                         const float* norm_w, std::uint32_t k_heads,
-                        std::uint32_t v_heads, float eps, hipStream_t stream) {
+                        std::uint32_t v_heads, float eps, hipStream_t stream,
+                        const float* out_base, void* out_q8_1,
+                        void* fused_state) {
   if (items == nullptr || count == 0 || count > 8 || max_tokens == 0 ||
-      max_tokens > kSsmConvTokensPerThread)
+      max_tokens > kSsmConvTokensPerThread ||
+      (out_q8_1 != nullptr && out_base == nullptr))
     return false;
   const auto channels = (2 * k_heads + v_heads) * kGdnDim;
   constexpr auto waves = kThreads / 32;
+  if (fused_state != nullptr && channels % kThreads == 0 &&
+      v_heads <= kGdnFusedMaxHeads && max_tokens <= 8) {
+    const std::uint32_t blocks = channels / kThreads +
+                                 (max_tokens * k_heads + waves - 1) / waves +
+                                 v_heads * (kGdnDim * kGdnLanes / kThreads) +
+                                 (max_tokens * v_heads + waves - 1) / waves;
+    hipLaunchKernelGGL(
+        (GdnDecodeFusedKernel<WeightType::kF32, 0, true>), dim3(blocks, count),
+        dim3(kThreads), 0, stream, nullptr, nullptr, 0, nullptr, nullptr,
+        qkv_stride, nullptr, z_stride, nullptr, conv_w, a, dt, norm_w, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, out_q8_1,
+        RollbackRows{}, RollbackRows{}, max_tokens, k_heads, v_heads, eps,
+        static_cast<GdnFusedState*>(fused_state), GdnPending{}, items, active,
+        out_base);
+    return hipGetLastError() == hipSuccess;
+  }
   hipLaunchKernelGGL((SsmConv4Kernel<true, true, float>),
                      dim3(Blocks(channels), 1, count), dim3(kThreads), 0,
                      stream, nullptr, qkv_stride, conv_w, nullptr, nullptr,

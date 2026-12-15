@@ -1086,6 +1086,11 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     if (!DenseBatch(l.shexp_down,base.shexp_up,base.shexp_out,rows,error))
       return false;
     // COMPARE
+    if (moe_defer_ok_ && rows <= 12 && out == base.block_out &&
+        c.num_experts_used <= 16) {
+      moe_vec_pending_ = true;
+      return true;
+    }
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
                 base.router + c.num_experts, c.num_experts + 1, out, rows,
                 c.num_experts_used, c.hidden_size, stream_);
@@ -1118,6 +1123,11 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
                                       c.expert_ff, rows * c.num_experts_used,
                                       c.num_experts, 1, stream_) != 0)
       return Fail(error, "batched routed vector projection failed");
+    if (moe_defer_ok_ && rows <= 12 && out == base.block_out &&
+        c.num_experts_used <= 16) {
+      moe_vec_pending_ = true;
+      return true;
+    }
     MoeEpilogue(base.down_e, base.weights, base.shexp_out,
                 base.router + c.num_experts, c.num_experts + 1, out, rows,
                 c.num_experts_used, c.hidden_size, stream_);
@@ -1389,6 +1399,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
   const auto body = [&]() -> bool {
     if (!AnyActive(items))
       return true;
+    struct BatchMixerRows {
+      const Executor* executor;
+      explicit BatchMixerRows(const Executor* e) : executor(e) {
+        executor->batch_mixer_rows_ = true;
+      }
+      ~BatchMixerRows() { executor->batch_mixer_rows_ = false; }
+    } batch_mixer_rows{this};
     for (std::size_t i = 0; i < items.size(); ++i) {
       if (!Check(hipMemcpyAsync(items[i].session->control_, batch_controls_ + i,
                                 sizeof(Session::Control), hipMemcpyHostToDevice,
@@ -1476,8 +1493,15 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
       if (model_->loop_adapter() != nullptr &&
           !ApplyLoopBeforeLayer(il, base, rows, false, false, error))
         return false;
-      if (!HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
-                      rows, error))
+      mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
+      const bool attn_mixed =
+          pending_combine_.mixer == &l.hc_attn
+              ? HcMix(l.hc_attn, base.res, true, base.mixed, base.inject, rows,
+                      error)
+              : HcMixBatch(l.hc_attn, base.res, normed, base.mixed, base.inject,
+                           rows, error);
+      mix_next_ = nullptr;
+      if (!attn_mixed)
         return false;
       if (dflash2())
         CaptureDflash(il,
@@ -1621,7 +1645,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                 l.ssm_in.empty() ? c.SsmValueDim() : l.ssm_in.rows,
                 l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
                 l.ssm_norm.f32(), c.ssm_num_k_heads, c.ssm_num_v_heads,
-                c.rms_eps, stream_))
+                c.rms_eps, stream_, nullptr, nullptr, gdn_batch_fused_state_))
           return Fail(error, "batched GatedDeltaNet launch failed");
       }
       UseScratch(base);
@@ -1638,8 +1662,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
           !defer_residual_ && !moe_pending_) {
         DropReadyQ8();
         Combine(base.res, l.hc_ffn.norm.f32(), rows, nullptr, &l.hc_ffn);
-        if (!HcMix(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
-                   error))
+        mix_next_ = &l.router;
+        const bool ffn_mixed =
+            HcMix(l.hc_ffn, base.res, true, base.mixed, base.inject, rows,
+                  error);
+        mix_next_ = nullptr;
+        if (!ffn_mixed)
           return false;
       } else {
         CombineBatch(base.res, l.hc_ffn.norm.f32(), rows);
@@ -1647,10 +1675,22 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                         error))
           return false;
       }
-      if (!MoeBatch(l, base.mixed, base.block_out, rows, error))
-        return false;
       const LoopAdapter* loop_ad = model_->loop_adapter();
       const bool loop_settle = loop_ad != nullptr && loop_ad->SettlesAfter(il);
+      const DeviceMixer* next_attn =
+          il + 1 < c.num_layers && !c.IsPleLayer(il + 1) && !loop_settle &&
+                  loop_ad == nullptr
+              ? &layers[il + 1].hc_attn
+              : nullptr;
+      const bool fuse_attn =
+          next_attn != nullptr && FusedMixer(*next_attn, rows);
+      moe_defer_ok_ = fuse_attn;
+      const bool moe_ok = MoeBatch(l, base.mixed, base.block_out, rows, error);
+      moe_defer_ok_ = false;
+      if (!moe_ok) {
+        moe_vec_pending_ = false;
+        return false;
+      }
       const float* next_norm =
           il + 1 < c.num_layers
               ? ((c.IsPleLayer(il + 1) || loop_settle)
@@ -1658,7 +1698,15 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                      : layers[il + 1].hc_attn.norm.f32())
               : model_->hc_head().norm.f32();
       UseScratch(base);
-      CombineBatch(base.res, next_norm, rows);
+      if (fuse_attn && pending_combine_.mixer == nullptr && !res_deferred_ &&
+          !defer_residual_ && !moe_pending_) {
+        DropReadyQ8();
+        Combine(base.res, next_norm, rows, nullptr, next_attn);
+      } else {
+        if (std::exchange(moe_vec_pending_, false))
+          PendingMoeEpilogue(rows);
+        CombineBatch(base.res, next_norm, rows);
+      }
       normed = next_norm != nullptr;
     }
     for (std::size_t i = 0; i < items.size(); ++i) {

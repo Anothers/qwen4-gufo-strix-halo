@@ -220,6 +220,7 @@ WeightType SmallType(GgmlType type) {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 constexpr std::uint32_t kVecBatch = 8;
+constexpr std::uint32_t kFusedMixerRows = 12;
 /// Rows of one draft head projection: a batch drafts at most eight sessions.
 constexpr std::uint32_t kDraftHeadRows = 8;
 // Keep prompt arithmetic independent of chunk width. A scoped, per-thread
@@ -1342,14 +1343,21 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         a, q4n_mmq_q8_1_bytes(static_cast<int>(kVecBatch), static_cast<int>(k)),
         error_msg);
   };
-  s.xn_q8_1 = q8_1(hc_dim);
-  s.lo_q8_1 = q8_1(c.hc_low_rank);
+  const auto mixer_q8_1 = [&](std::size_t k) {
+    return Alloc<std::uint8_t>(
+        a, q4n_mmq_q8_1_bytes(static_cast<int>(kFusedMixerRows), static_cast<int>(k)),
+        error_msg);
+  };
+  s.xn_q8_1 = mixer_q8_1(hc_dim);
+  s.lo_q8_1 = mixer_q8_1(c.hc_low_rank);
   s.mixed_q8_1 = q8_1(hidden);
   s.gdn_q8_1 = q8_1(c.SsmValueDim());
   s.ctx_q8_1 = q8_1(c.AttentionQDim());
   e->hc_fused_state_ =
       Alloc<std::uint8_t>(a, HcMixQ8FusedStateBytes(), error_msg);
   e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
+  e->gdn_batch_fused_state_ =
+      Alloc<std::uint8_t>(a, 8 * GdnFusedStateBytes(), error_msg);
   e->router_fused_state_ =
       Alloc<std::uint8_t>(a, RouterFusedStateBytes(), error_msg);
   e->indexer_fused_state_ =
@@ -3429,8 +3437,10 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   // Model geometry and Q8_0 projections only: a mixer in another format
   // keeps the separate kernels.
   const Config& c = config();
-  return hc_fused_state_ != nullptr && !MatrixRows(n_tokens) &&
-         n_tokens <= kVecBatch && c.hc_count == 4 &&
+  const std::uint32_t limit =
+      batch_mixer_rows_ && c.hc_low_rank <= 256 ? kFusedMixerRows : kVecBatch;
+  return hc_fused_state_ != nullptr && !prefill_phase &&
+         n_tokens <= limit && c.hc_count == 4 &&
          ((c.hidden_size == 2560 && c.hc_low_rank == 320) ||
           (c.hidden_size == 2048 && c.hc_low_rank == 256)) &&
          m.down.type == GgmlType::kQ8_0 && m.down.rows == c.hc_low_rank &&
@@ -3445,15 +3455,15 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   const Config& c = config();
   inject_fused_ = nullptr;
   const bool moe_vec = std::exchange(moe_vec_pending_, false);
-  const bool fuse_next = next != nullptr && gamma != nullptr &&
-                         !MatrixRows(n_tokens) && FusedMixer(*next, n_tokens);
+  const bool fuse_next =
+      next != nullptr && gamma != nullptr && FusedMixer(*next, n_tokens);
   if (moe_vec && !fuse_next)
     PendingMoeEpilogue(n_tokens);
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
   // same norm quantized into the tiled Q8 layout for its W8A8 down
   // projection: half the bytes for the combine and the epilogue, and no
   // separate activation pass for the projection.
-  xn_half_ = wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr;
+  xn_half_ = !fuse_next && wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr;
   xn_q8_ready_ = {};  // s_.xn is rewritten (or left stale) below
   const bool skip_xn_q8 =
       xn_half_ && HcF16DownEnabled() && !capturing_ && n_tokens >= 512 &&
@@ -3644,6 +3654,9 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         mix.moe_k = c.num_experts_used;
         mix.moe_block_out = s_.block_out;
       }
+      const bool vec_rows = n_tokens <= kVecBatch;
+      if (!vec_rows)
+        mix.mixed_q8 = nullptr;
       if (!HcMixQ8Fused(hc_fused_state_, mix, n_tokens, stream_)) {
         AssignError(error_msg, "fused HC mixer failed");
         return false;
@@ -3651,7 +3664,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       inject_fused_ = nullptr;
       q8t_src_ = nullptr;
       half_src_ = nullptr;
-      mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
+      if (vec_rows)
+        mixed_q8_ready_ = {mixed, s_.mixed_q8_1, n_tokens, c.hidden_size};
       inject_parts_ = fused_inject ? HcInjectParts(c.hidden_size) : 1;
       return inject == nullptr || m.inject.empty() || fused_inject ||
              Dense(m.inject, s_.xn, inject, n_tokens, error_msg);
