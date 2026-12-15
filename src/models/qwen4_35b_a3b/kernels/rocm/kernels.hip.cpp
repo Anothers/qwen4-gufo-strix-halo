@@ -868,6 +868,27 @@ __device__ __forceinline__ void StoreBf16_4_NT(std::uint16_t* p, float4 v) {
                               reinterpret_cast<std::uint64_t*>(p));
 }
 
+__device__ __forceinline__ float4 Load4_NT(const __half* p) {
+  const std::uint64_t raw =
+      __builtin_nontemporal_load(reinterpret_cast<const std::uint64_t*>(p));
+  const float2 lo = __half22float2(
+      __builtin_bit_cast(__half2, static_cast<std::uint32_t>(raw)));
+  const float2 hi = __half22float2(
+      __builtin_bit_cast(__half2, static_cast<std::uint32_t>(raw >> 32)));
+  return float4{lo.x, lo.y, hi.x, hi.y};
+}
+
+__device__ __forceinline__ void StoreU128_NT(__half* dst, const __half* src) {
+  const uint4 v = *reinterpret_cast<const uint4*>(src);
+  auto* d = reinterpret_cast<std::uint64_t*>(dst);
+  const std::uint64_t lo =
+      static_cast<std::uint64_t>(v.x) | (static_cast<std::uint64_t>(v.y) << 32);
+  const std::uint64_t hi =
+      static_cast<std::uint64_t>(v.z) | (static_cast<std::uint64_t>(v.w) << 32);
+  __builtin_nontemporal_store(lo, d);
+  __builtin_nontemporal_store(hi, d + 1);
+}
+
 // Same two half2 loads and conversions as WidenF16ToF32Kernel.
 // Keep the conversion adjacent to the existing float epilogue.
 __device__ __forceinline__ float4 ReadHcHalf(HcRow fmt, const std::uint16_t* p) {
@@ -1322,7 +1343,10 @@ __global__ void HcCombinePairRowsKernel(
     const float* inject_w, float* inject_out, const std::int32_t* slot_to_pos,
     HcRow shared_half, HcRow prior_half = HcRow::F32) {
   constexpr std::uint32_t kStreams = 4;
-  constexpr std::uint32_t kMaxChunks = 3;  // 2560 / 4 / kThreads, rounded up
+  // HcCombinePairRowsKernel is dispatched exclusively for hidden == 2048
+  // (2048 / 4 / 256 == 2 chunks). Keeping kMaxChunks=2 eliminates 48B scratch
+  // spills on both Clang 23 & Clang 24 and boosts occupancy.
+  constexpr std::uint32_t kMaxChunks = 2;
   __shared__ float bank[2][kStreams][kThreads / 32];
   auto& shared = bank[threadIdx.y];
   const std::uint32_t t = blockIdx.x * 2 + threadIdx.y;
@@ -1374,25 +1398,54 @@ __global__ void HcCombinePairRowsKernel(
     }
     float4 b{0.0F, 0.0F, 0.0F, 0.0F};
     if (i < hidden) {
-      for (std::uint32_t k = 0; k < used; ++k) {
-        const float wk = weights[t * used + k];
-        const __half* row_ptr =
-            slot_to_pos != nullptr
-                ? expert_out +
-                      static_cast<std::size_t>(
-                          used <= 8
-                              ? slot_pos[k]
-                              : static_cast<std::uint32_t>(
-                                    slot_to_pos[static_cast<std::size_t>(t) *
-                                                    used +
-                                                k])) *
-                          hidden
-                : rows + static_cast<std::size_t>(k) * hidden;
-        const float4 e = Load4(row_ptr + i);
-        b.x += wk * e.x;
-        b.y += wk * e.y;
-        b.z += wk * e.z;
-        b.w += wk * e.w;
+      if (used == 8) {
+        // 4-deep non-temporal preload of streaming 134 MB down_e rows (0-bit-diff).
+        const float* wt = weights + t * 8;
+        const auto get_ptr = [&](std::uint32_t k) -> const __half* {
+          return slot_to_pos != nullptr
+                     ? expert_out + static_cast<std::size_t>(slot_pos[k]) * hidden + i
+                     : rows + static_cast<std::size_t>(k) * hidden + i;
+        };
+        const float4 e0 = Load4_NT(get_ptr(0));
+        const float4 e1 = Load4_NT(get_ptr(1));
+        const float4 e2 = Load4_NT(get_ptr(2));
+        const float4 e3 = Load4_NT(get_ptr(3));
+        const float w0 = wt[0], w1 = wt[1], w2 = wt[2], w3 = wt[3];
+        const float4 e4 = Load4_NT(get_ptr(4));
+        const float4 e5 = Load4_NT(get_ptr(5));
+        const float4 e6 = Load4_NT(get_ptr(6));
+        const float4 e7 = Load4_NT(get_ptr(7));
+        const float w4 = wt[4], w5 = wt[5], w6 = wt[6], w7 = wt[7];
+        const float4 ev[8] = {e0, e1, e2, e3, e4, e5, e6, e7};
+        const float wv[8] = {w0, w1, w2, w3, w4, w5, w6, w7};
+#pragma unroll
+        for (int kk = 0; kk < 8; ++kk) {
+          b.x = __fmaf_rn(wv[kk], ev[kk].x, b.x);
+          b.y = __fmaf_rn(wv[kk], ev[kk].y, b.y);
+          b.z = __fmaf_rn(wv[kk], ev[kk].z, b.z);
+          b.w = __fmaf_rn(wv[kk], ev[kk].w, b.w);
+        }
+      } else {
+        for (std::uint32_t k = 0; k < used; ++k) {
+          const float wk = weights[t * used + k];
+          const __half* row_ptr =
+              slot_to_pos != nullptr
+                  ? expert_out +
+                        static_cast<std::size_t>(
+                            used <= 8
+                                ? slot_pos[k]
+                                : static_cast<std::uint32_t>(
+                                      slot_to_pos[static_cast<std::size_t>(t) *
+                                                      used +
+                                                  k])) *
+                            hidden
+                  : rows + static_cast<std::size_t>(k) * hidden;
+          const float4 e = Load4_NT(row_ptr + i);
+          b.x += wk * e.x;
+          b.y += wk * e.y;
+          b.z += wk * e.z;
+          b.w += wk * e.w;
+        }
       }
       const float4 sh =
           shared_half != HcRow::F32
@@ -7016,7 +7069,10 @@ __device__ __forceinline__ RasterTile GroupedRasterTile() {
 /// blocks of one activation tile run back to back and share it in L2.
 template<int BM, int BN, int BK, int WM, int WN, bool kHcDown = false,
          bool kRowsFastest = false>
-__launch_bounds__(256) __global__ void W8A8BlockedWmmaGEMMKernel(
+#if defined(__clang_major__) && __clang_major__ >= 24
+__attribute__((amdgpu_waves_per_eu(8, 8)))
+#endif
+__launch_bounds__(256, 2) __global__ void W8A8BlockedWmmaGEMMKernel(
     const void* __restrict__ w, const void* __restrict__ x_blocks,
     std::conditional_t<kHcDown, __half, float>* __restrict__ y,
     std::size_t batch, std::size_t m, std::size_t k) {
@@ -9229,7 +9285,7 @@ __launch_bounds__(256) __global__
       const __half* src = scratch + (tr * kOutStride) + (chunk * 8);
       __half* o = out + (static_cast<std::size_t>(dst) * m) + r;
       if (m % 8 == 0) {
-        *reinterpret_cast<uint4*>(o) = *reinterpret_cast<const uint4*>(src);
+        StoreU128_NT(o, src);
       } else {
         for (int e = 0; e < 8 && r + e < m_i; ++e)
           o[e] = src[e];
@@ -11993,8 +12049,6 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     static_assert(4 * kPlane * sizeof(float) <= sizeof(s_lds));
     float* gates = reinterpret_cast<float*>(s_lds);
     const std::size_t hidden = m / 4;
-    // PR #2035[01]: load each step's four norm rows one step ahead so memory
-    // latency hides behind the previous step's gate transpose and stores.
     const unsigned token_in_tile = tid / (kHiddenTile / 4);
     const unsigned h_local = (tid % (kHiddenTile / 4)) * 4;
     const std::size_t h = r_block / 4 + h_local;
@@ -12003,6 +12057,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
       const int token_group = step % WN;
       return t_block + (token_group * kWaveTokTiles + j) * 16 + token_in_tile;
     };
+#if !defined(__clang_major__) || __clang_major__ < 24
     const auto load_xn = [&](int step, uint2(&raw)[4]) {
       const std::size_t token = step_token(step);
       if (token >= batch)
@@ -12014,17 +12069,20 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     };
     uint2 xn_next[4] = {};
     load_xn(0, xn_next);
+#endif
 #pragma unroll
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
       for (int token_group = 0; token_group < WN; ++token_group) {
         const int step = j * WN + token_group;
+#if !defined(__clang_major__) || __clang_major__ < 24
         uint2 xn_raw[4];
 #pragma unroll
         for (unsigned stream = 0; stream < 4; ++stream)
           xn_raw[stream] = xn_next[stream];
         if (step + 1 < kWaveTokTiles * WN)
           load_xn(step + 1, xn_next);
+#endif
         if (wave_tok == token_group) {
 #pragma unroll
           for (int i = 0; i < kWaveRowTiles; ++i) {
@@ -12045,11 +12103,15 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           for (unsigned stream = 0; stream < 4; ++stream) {
             const float* g = gates + stream * kPlane +
                              token_in_tile * kStreamStride + h_local;
+#if !defined(__clang_major__) || __clang_major__ < 24
             const float2 lo =
                 __half22float2(__builtin_bit_cast(__half2, xn_raw[stream].x));
             const float2 hi =
                 __half22float2(__builtin_bit_cast(__half2, xn_raw[stream].y));
             const float4 v{lo.x, lo.y, hi.x, hi.y};
+#else
+            const float4 v = Load4(xn + token * m + stream * hidden + h);
+#endif
             // Preserve the separate mixer's F32 FMA rounding.
             value.x = __fmaf_rn(v.x, SigmoidF(g[0]), value.x);
             value.y = __fmaf_rn(v.y, SigmoidF(g[1]), value.y);
@@ -13912,6 +13974,640 @@ __launch_bounds__(8 * 32) __global__ void GdnConvolvedCheckpointsKernel(
 
 }  // namespace
 
+
+// ============================================================================
+// W6-2B: 64-block Chunk-32 Wave32 FP16 WMMA WY/UT GDN Prefill (Crucible-style)
+// Enabled via GUFO_GDN_WY_WMMA=1 for A/B speed & accuracy validation.
+// ============================================================================
+namespace gdn_wy {
+using H16 = _Float16 __attribute__((ext_vector_type(16)));
+using F8 = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ int Swiz128(int row, int col) {
+  return col ^ ((row & 7) << 3);
+}
+
+__device__ __forceinline__ H16 SH2ToWmmaB(const std::uint32_t s[4], int half_w) {
+  H16 b;
+  auto* bu = reinterpret_cast<std::uint32_t*>(&b);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const std::uint32_t my = s[i];
+    const std::uint32_t pt = __shfl_xor(my, 16);
+    const std::uint32_t ev = half_w ? pt : my;
+    const std::uint32_t od = half_w ? my : pt;
+    bu[2 * i] = __builtin_amdgcn_perm(od, ev, 0x05040100u);
+    bu[2 * i + 1] = __builtin_amdgcn_perm(od, ev, 0x07060302u);
+  }
+  return b;
+}
+
+__device__ __forceinline__ F8 SH2ToF8(const std::uint32_t s[4], float scale) {
+  F8 f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const __half2 h2 = __builtin_bit_cast(__half2, s[i]);
+    const float2 v = __half22float2(h2);
+    f[2 * i] = v.x * scale;
+    f[2 * i + 1] = v.y * scale;
+  }
+  return f;
+}
+
+__device__ __forceinline__ void F8ToSH2(const F8& f, std::uint32_t s[4]) {
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const __half2 h2 = __floats2half2_rn(f[2 * i], f[2 * i + 1]);
+    s[i] = __builtin_bit_cast(std::uint32_t, h2);
+  }
+}
+
+__device__ __forceinline__ H16 LdKSwiz128(const __half* s_mat, int row, int k0) {
+  H16 v;
+  auto* dst = reinterpret_cast<uint4*>(&v);
+  dst[0] = *reinterpret_cast<const uint4*>(s_mat + row * 128 + Swiz128(row, k0));
+  dst[1] = *reinterpret_cast<const uint4*>(s_mat + row * 128 + Swiz128(row, k0 + 8));
+  return v;
+}
+
+__device__ __forceinline__ H16 LdStrided16(const __half* base, int row,
+                                           int stride, int col0) {
+  H16 v;
+  auto* dst = reinterpret_cast<uint4*>(&v);
+  dst[0] = *reinterpret_cast<const uint4*>(base + row * stride + col0);
+  dst[1] = *reinterpret_cast<const uint4*>(base + row * stride + col0 + 8);
+  return v;
+}
+
+// Prepares conv1d+SiLU+L2norm Q (scaled by 1/sqrt(128)) and K into [16, R, 128] FP16.
+// Grid: (16, ceil(R / 32)), Block: 128 (4 waves x 8 tokens per wave).
+__launch_bounds__(128) __global__ void GdnWyPrepQkKernel(
+    const __half* __restrict__ qkv_half, const float* __restrict__ conv_w,
+    const float* __restrict__ conv_state, __half* __restrict__ q_out,
+    __half* __restrict__ k_out, int n_tokens, float eps) {
+  constexpr int kChannels = 8192;
+  const int kh = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int t0 = static_cast<int>(blockIdx.y) * 32 + wave * 8;
+  if (t0 >= n_tokens) return;
+
+  const int q_ch = kh * 128 + lane * 4;
+  const int k_ch = 2048 + q_ch;
+
+  float4 qw[4], kw[4];
+#pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    qw[m] = reinterpret_cast<const float4*>(conv_w)[q_ch + m];
+    kw[m] = reinterpret_cast<const float4*>(conv_w)[k_ch + m];
+  }
+
+  auto ld4 = [&](int rr, int ch) -> float4 {
+    if (rr >= 0) {
+      return (rr < n_tokens)
+                 ? Load4(qkv_half + static_cast<std::size_t>(rr) * kChannels + ch)
+                 : float4{0.f, 0.f, 0.f, 0.f};
+    }
+    return *reinterpret_cast<const float4*>(
+        conv_state + static_cast<std::size_t>(rr + 3) * kChannels + ch);
+  };
+
+  float4 qh0 = ld4(t0 - 3, q_ch), qh1 = ld4(t0 - 2, q_ch), qh2 = ld4(t0 - 1, q_ch);
+  float4 kh0 = ld4(t0 - 3, k_ch), kh1 = ld4(t0 - 2, k_ch), kh2 = ld4(t0 - 1, k_ch);
+  const float inv_sqrt_d = rsqrtf(128.0f);
+
+  __half* q_dst = q_out + static_cast<std::size_t>(kh) * n_tokens * 128 + lane * 4;
+  __half* k_dst = k_out + static_cast<std::size_t>(kh) * n_tokens * 128 + lane * 4;
+
+#pragma unroll 1
+  for (int j = 0; j < 8; ++j) {
+    const int t = t0 + j;
+    if (t >= n_tokens) break;
+    const float4 qx = ld4(t, q_ch);
+    const float4 kx = ld4(t, k_ch);
+    const float4 qv{
+        SsmConv4Value(qw[0], qh0.x, qh1.x, qh2.x, qx.x),
+        SsmConv4Value(qw[1], qh0.y, qh1.y, qh2.y, qx.y),
+        SsmConv4Value(qw[2], qh0.z, qh1.z, qh2.z, qx.z),
+        SsmConv4Value(qw[3], qh0.w, qh1.w, qh2.w, qx.w)};
+    const float4 kv{
+        SsmConv4Value(kw[0], kh0.x, kh1.x, kh2.x, kx.x),
+        SsmConv4Value(kw[1], kh0.y, kh1.y, kh2.y, kx.y),
+        SsmConv4Value(kw[2], kh0.z, kh1.z, kh2.z, kx.z),
+        SsmConv4Value(kw[3], kh0.w, kh1.w, kh2.w, kx.w)};
+    qh0 = qh1; qh1 = qh2; qh2 = qx;
+    kh0 = kh1; kh1 = kh2; kh2 = kx;
+
+    float qs = __builtin_fmaf(qv.w, qv.w, __builtin_fmaf(qv.z, qv.z, __builtin_fmaf(qv.y, qv.y, qv.x * qv.x)));
+    float ks = __builtin_fmaf(kv.w, kv.w, __builtin_fmaf(kv.z, kv.z, __builtin_fmaf(kv.y, kv.y, kv.x * kv.x)));
+    qs = WaveSum(qs);
+    ks = WaveSum(ks);
+    const float qsc = rsqrtf(qs + eps) * inv_sqrt_d;
+    const float ksc = rsqrtf(ks + eps);
+
+    const __half2 q2_0 = __floats2half2_rn(qv.x * qsc, qv.y * qsc);
+    const __half2 q2_1 = __floats2half2_rn(qv.z * qsc, qv.w * qsc);
+    const __half2 k2_0 = __floats2half2_rn(kv.x * ksc, kv.y * ksc);
+    const __half2 k2_1 = __floats2half2_rn(kv.z * ksc, kv.w * ksc);
+    *reinterpret_cast<uint2*>(q_dst + static_cast<std::size_t>(t) * 128) =
+        uint2{__builtin_bit_cast(std::uint32_t, q2_0),
+              __builtin_bit_cast(std::uint32_t, q2_1)};
+    *reinterpret_cast<uint2*>(k_dst + static_cast<std::size_t>(t) * 128) =
+        uint2{__builtin_bit_cast(std::uint32_t, k2_0),
+              __builtin_bit_cast(std::uint32_t, k2_1)};
+  }
+}
+
+__launch_bounds__(256) __global__ void GdnWyCheckpointHistoryKernel(
+    const __half* __restrict__ qkv_half, const float* __restrict__ conv_state,
+    GdnCheckpoint checkpoint) {
+  constexpr int kChannels = 8192;
+  const int ch = blockIdx.x * 256 + threadIdx.x;
+  if (ch >= kChannels) return;
+  for (std::uint32_t cp = 0; cp < checkpoint.count; ++cp) {
+    float* dst = checkpoint.history[cp];
+    if (dst == nullptr) continue;
+    const int n_cp = static_cast<int>(checkpoint.tokens[cp]);
+    for (int j = 0; j < 3; ++j) {
+      const int rr = n_cp - 3 + j;
+      dst[j * kChannels + ch] =
+          rr >= 0 ? __half2float(qkv_half[static_cast<std::size_t>(rr) * kChannels + ch])
+                  : conv_state[(rr + 3) * kChannels + ch];
+    }
+  }
+}
+
+// 64 blocks (32 v_heads x 2 halves of 64 V cols), 128 threads (4 waves), 28 KiB LDS.
+__launch_bounds__(128, 4) __global__ void GdnWyWmmaPrefillKernel(
+    const __half* __restrict__ qkv_half, const float* __restrict__ conv_w,
+    const float* __restrict__ conv_state, const __half* __restrict__ q_all,
+    const __half* __restrict__ k_all, const float* __restrict__ alpha_beta,
+    const float* __restrict__ a_vec, const float* __restrict__ dt_vec,
+    const __half* __restrict__ z_half, const float* __restrict__ norm_w,
+    float* __restrict__ state, __half* __restrict__ out_half,
+    __half* __restrict__ y_ring_base, unsigned long long* __restrict__ prog,
+    unsigned gen, int n_tokens, float eps, bool blocked,
+    GdnCheckpoint checkpoint) {
+  constexpr int BT = 32;
+  constexpr int U_STR = 40;
+  constexpr int LA_STR = 40;
+  constexpr int kChannels = 8192;
+
+  __shared__ alignas(16) __half s_K[BT * 128];
+  __shared__ alignas(16) __half s_Q[BT * 128];
+  __shared__ alignas(16) __half s_UT[64 * U_STR];
+  __shared__ alignas(16) __half s_L[BT * LA_STR];
+  __shared__ alignas(16) __half s_A[BT * LA_STR];
+  __shared__ float s_g[BT], s_eg[BT], s_beta[BT], s_end_sc[BT];
+  __shared__ float s_nw[128];
+
+  const int R = n_tokens;
+  if (R <= 0) return;
+
+  const int h = blockIdx.x >> 1;
+  const int vh = blockIdx.x & 1;
+  const int v_blk = vh * 64;
+  const int tid = threadIdx.x;
+  const int w = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane = tid & 31;
+  const int col = lane & 15;
+  const int half_w = lane >> 4;
+  const int kh = h & 15;  // Qwen4 GDN: kh = h % k_heads (k_heads = 16)
+
+  const __half* q_head_h = q_all + static_cast<std::size_t>(kh) * R * 128;
+  const __half* k_head_h = k_all + static_cast<std::size_t>(kh) * R * 128;
+  const int v_ch_base = 4096 + h * 128 + v_blk;
+  __half* y_ring = y_ring_base + static_cast<std::size_t>(h) * (4 * BT * 128);
+  const float a_h = a_vec[h];
+  const float dt_h = dt_vec[h];
+
+  s_nw[tid] = norm_w[tid];
+  float* state_h = state + static_cast<std::size_t>(h) * 128 * 128;
+
+  // Load state_h[v_col][k_row] (Gufo layout: [v_heads][v][k]) into packed FP16 S_h2[kt][4].
+  std::uint32_t S_h2[8][4];
+  const int v_col = v_blk + w * 16 + col;
+#pragma unroll 1
+  for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float f0 = state_h[v_col * 128 + (kt * 16 + half_w + 4 * i)];
+      const float f1 = state_h[v_col * 128 + (kt * 16 + half_w + 4 * i + 2)];
+      const __half2 h2 = __floats2half2_rn(f0, f1);
+      S_h2[kt][i] = __builtin_bit_cast(std::uint32_t, h2);
+    }
+  }
+
+  const unsigned long long tag = static_cast<unsigned long long>(gen) << 32;
+  auto publish = [&](int done_chunks) {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+    __syncthreads();
+    if (tid == 0) {
+      __hip_atomic_store(prog + h * 2 + vh,
+                         tag | static_cast<unsigned>(done_chunks),
+                         __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+  };
+  auto wait_partner = [&](int need_chunks) {
+    if (tid == 0) {
+      const int partner = h * 2 + (vh ^ 1);
+      for (;;) {
+        const unsigned long long v = __hip_atomic_load(
+            prog + partner, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        if ((v >> 32) == gen && static_cast<unsigned>(v) >= static_cast<unsigned>(need_chunks))
+          break;
+        __builtin_amdgcn_s_sleep(1);
+      }
+      __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    }
+    __syncthreads();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+  };
+
+  float nw_lane[4];
+  __syncthreads();
+#pragma unroll
+  for (int r = 0; r < 4; ++r) nw_lane[r] = s_nw[r * 32 + lane];
+
+  auto gate_chunk = [&](int gc, int gr0, int gclen) {
+    const __half* y_slot = y_ring + static_cast<std::size_t>(gc & 3) * (BT * 128);
+    const int r_start = vh * (BT / 2) + w * 4;
+#pragma unroll 1
+    for (int i = 0; i < 4; ++i) {
+      if (r_start + i < gclen) {
+        const int rr = gr0 + r_start + i;
+        const __half* y_row = y_slot + static_cast<std::size_t>(r_start + i) * 128;
+        const __half* z_row = z_half + static_cast<std::size_t>(rr) * 4096 + h * 128;
+        float v_arr[4], z_arr[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          v_arr[r] = __half2float(y_row[r * 32 + lane]);
+          z_arr[r] = __half2float(z_row[r * 32 + lane]);
+        }
+        GdnEpilogueBlocked(v_arr, z_arr, nw_lane,
+                           static_cast<std::size_t>(rr) * 32 + h, lane, 32, eps,
+                           nullptr, nullptr, out_half, nullptr, 0, blocked);
+      }
+    }
+  };
+
+  std::uint32_t next_cp = 0;
+  int prev_r0 = 0;
+  int prev_clen = 0;
+  int c = 0;
+
+  for (int r0 = 0; r0 < R; ) {
+    while (next_cp < checkpoint.count &&
+           static_cast<int>(checkpoint.tokens[next_cp]) <= r0) {
+      ++next_cp;
+    }
+    int clen = min(BT, R - r0);
+    if (next_cp < checkpoint.count) {
+      const int cp_tok = static_cast<int>(checkpoint.tokens[next_cp]);
+      if (cp_tok > r0 && cp_tok < r0 + clen) clen = cp_tok - r0;
+    }
+
+    if (tid < BT) {
+      const float alpha_v = (tid < clen) ? alpha_beta[(r0 + tid) * 64 + h] : 0.f;
+      const float beta_v = (tid < clen) ? alpha_beta[(r0 + tid) * 64 + 32 + h] : 0.f;
+      const float gv = (tid < clen) ? (a_h * SoftplusF(alpha_v + dt_h)) : 0.f;
+      const float bv = (tid < clen) ? SigmoidF(beta_v) : 0.f;
+      float gsum = gv;
+      for (int off = 1; off < 32; off <<= 1) {
+        const float up = __shfl_up(gsum, off);
+        if (lane >= off) gsum += up;
+      }
+      s_g[tid] = gsum;
+      s_eg[tid] = __expf(gsum);
+      s_beta[tid] = bv;
+    }
+
+    // Coalesced float4 conv1d + SiLU on V into s_UT[v][t]
+    {
+      const int rg = tid >> 4;
+      const int c4 = (tid & 15) * 4;
+      const int ch0 = v_ch_base + c4;
+      const int r_base = rg * 4;
+      auto ld_v4 = [&](int rr) -> float4 {
+        if (rr >= 0) {
+          return (rr < R) ? Load4(qkv_half + static_cast<std::size_t>(rr) * kChannels + ch0)
+                          : float4{0.f, 0.f, 0.f, 0.f};
+        }
+        return *reinterpret_cast<const float4*>(
+            conv_state + static_cast<std::size_t>(rr + 3) * kChannels + ch0);
+      };
+      const float4 x0 = ld_v4(r0 + r_base - 3);
+      const float4 x1 = ld_v4(r0 + r_base - 2);
+      const float4 x2 = ld_v4(r0 + r_base - 1);
+      const float4 x3 = ld_v4(r0 + r_base + 0);
+      const float4 x4 = ld_v4(r0 + r_base + 1);
+      const float4 x5 = ld_v4(r0 + r_base + 2);
+      const float4 x6 = ld_v4(r0 + r_base + 3);
+      const float4 cw0 = reinterpret_cast<const float4*>(conv_w)[ch0 + 0];
+      const float4 cw1 = reinterpret_cast<const float4*>(conv_w)[ch0 + 1];
+      const float4 cw2 = reinterpret_cast<const float4*>(conv_w)[ch0 + 2];
+      const float4 cw3 = reinterpret_cast<const float4*>(conv_w)[ch0 + 3];
+      auto store_col = [&](int m, float4 cw, float a0, float a1, float a2,
+                           float a3, float a4, float a5, float a6) {
+        const float v0 = (r_base + 0 < clen) ? SsmConv4Value(cw, a0, a1, a2, a3) : 0.f;
+        const float v1 = (r_base + 1 < clen) ? SsmConv4Value(cw, a1, a2, a3, a4) : 0.f;
+        const float v2 = (r_base + 2 < clen) ? SsmConv4Value(cw, a2, a3, a4, a5) : 0.f;
+        const float v3 = (r_base + 3 < clen) ? SsmConv4Value(cw, a3, a4, a5, a6) : 0.f;
+        __half* dst = s_UT + (c4 + m) * U_STR + r_base;
+        dst[0] = __float2half_rn(v0);
+        dst[1] = __float2half_rn(v1);
+        dst[2] = __float2half_rn(v2);
+        dst[3] = __float2half_rn(v3);
+      };
+      store_col(0, cw0, x0.x, x1.x, x2.x, x3.x, x4.x, x5.x, x6.x);
+      store_col(1, cw1, x0.y, x1.y, x2.y, x3.y, x4.y, x5.y, x6.y);
+      store_col(2, cw2, x0.z, x1.z, x2.z, x3.z, x4.z, x5.z, x6.z);
+      store_col(3, cw3, x0.w, x1.w, x2.w, x3.w, x4.w, x5.w, x6.w);
+    }
+
+    // Load pre-normalized FP16 Q and K [BT, 128] into swizzled LDS
+    {
+      const int l_r0 = tid >> 4;
+      const int l_k0 = (tid & 15) * 8;
+#pragma unroll
+      for (int step = 0; step < 4; ++step) {
+        const int r = l_r0 + step * 8;
+        const bool valid = (r < clen);
+        const uint4 kv =
+            valid ? *reinterpret_cast<const uint4*>(
+                        k_head_h + static_cast<std::size_t>(r0 + r) * 128 + l_k0)
+                  : make_uint4(0, 0, 0, 0);
+        const uint4 qv =
+            valid ? *reinterpret_cast<const uint4*>(
+                        q_head_h + static_cast<std::size_t>(r0 + r) * 128 + l_k0)
+                  : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(s_K + r * 128 + Swiz128(r, l_k0)) = kv;
+        *reinterpret_cast<uint4*>(s_Q + r * 128 + Swiz128(r, l_k0)) = qv;
+      }
+    }
+    __syncthreads();
+    if (tid < BT) {
+      const float g_end = s_g[clen - 1];
+      s_end_sc[tid] = (tid < clen) ? __expf(g_end - s_g[tid]) : 0.f;
+    }
+
+    // U0 = beta * (v - exp(g) * (K @ S))
+    {
+      F8 acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+      F8 acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 2
+      for (int kt = 0; kt < 8; ++kt) {
+        const H16 sb = SH2ToWmmaB(S_h2[kt], half_w);
+        const H16 ka0 = LdKSwiz128(s_K, col, kt * 16);
+        const H16 ka1 = LdKSwiz128(s_K, 16 + col, kt * 16);
+        acc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka0, sb, acc0);
+        acc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka1, sb, acc1);
+      }
+      const int v_loc = w * 16 + col;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r0i = half_w + 2 * i;
+        const float v0 = __half2float(s_UT[v_loc * U_STR + r0i]);
+        s_UT[v_loc * U_STR + r0i] =
+            __float2half_rn(s_beta[r0i] * (v0 - s_eg[r0i] * acc0[i]));
+        const int r1i = 16 + r0i;
+        const float v1 = __half2float(s_UT[v_loc * U_STR + r1i]);
+        s_UT[v_loc * U_STR + r1i] =
+            __float2half_rn(s_beta[r1i] * (v1 - s_eg[r1i] * acc1[i]));
+      }
+    }
+
+    // K@K^T (waves 0..2) + A(0,0) (wave 3)
+    auto run_tile = [&](bool is_A, int tr, int tc) {
+      F8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+      const __half* matA = is_A ? s_Q : s_K;
+#pragma unroll 1
+      for (int kt = 0; kt < 8; ++kt) {
+        const H16 a_op = LdKSwiz128(matA, tr * 16 + col, kt * 16);
+        const H16 b_op = LdKSwiz128(s_K, tc * 16 + col, kt * 16);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_op, b_op, acc);
+      }
+      __half* dst = is_A ? s_A : s_L;
+      const int c_abs = tc * 16 + col;
+      const float gc = s_g[c_abs];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r_abs = tr * 16 + half_w + 2 * i;
+        float val = 0.f;
+        if (is_A) {
+          if (r_abs >= c_abs && r_abs < clen)
+            val = acc[i] * __expf(s_g[r_abs] - gc);
+        } else {
+          if (r_abs > c_abs && r_abs < clen)
+            val = acc[i] * __expf(s_g[r_abs] - gc) * s_beta[r_abs];
+        }
+        dst[r_abs * LA_STR + c_abs] = __float2half_rn(val);
+      }
+    };
+    if (w == 0) run_tile(false, 0, 0);
+    else if (w == 1) run_tile(false, 1, 0);
+    else if (w == 2) run_tile(false, 1, 1);
+    else run_tile(true, 0, 0);
+    __syncthreads();
+
+    // Blocked 16x16 forward substitution overlapped with A(1,0) & A(1,1)
+    {
+      auto fwd16_w01 = [&](int t_off) {
+        const int v_loc = w * 32 + lane;
+        __half* u_row = s_UT + v_loc * U_STR + t_off;
+        float u[16];
+#pragma unroll
+        for (int t = 0; t < 16; ++t) u[t] = __half2float(u_row[t]);
+#pragma unroll
+        for (int t = 1; t < 16; ++t) {
+          float sum = u[t];
+          const __half* lt = s_L + (t_off + t) * LA_STR + t_off;
+#pragma unroll
+          for (int k = 0; k < t; ++k) sum -= __half2float(lt[k]) * u[k];
+          u[t] = sum;
+        }
+#pragma unroll
+        for (int t = 0; t < 16; ++t) u_row[t] = __float2half_rn(u[t]);
+      };
+      if (w < 2) fwd16_w01(0);
+      else if (w == 2) run_tile(true, 1, 0);
+      else run_tile(true, 1, 1);
+      __syncthreads();
+
+      {
+        const H16 la = LdStrided16(s_L, 16 + col, LA_STR, 0);
+        const H16 ub = LdStrided16(s_UT, w * 16 + col, U_STR, 0);
+        F8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(la, ub, acc);
+        const int v_loc = w * 16 + col;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int r1 = 16 + half_w + 2 * i;
+          s_UT[v_loc * U_STR + r1] =
+              __float2half_rn(__half2float(s_UT[v_loc * U_STR + r1]) - acc[i]);
+        }
+      }
+      __syncthreads();
+      if (w < 2) fwd16_w01(16);
+    }
+    __syncthreads();
+
+    // Y = exp(g) * (Q @ S) + A @ U -> 4-slot L2-resident y_ring
+    {
+      F8 y0 = {0, 0, 0, 0, 0, 0, 0, 0};
+      F8 y1 = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll 2
+      for (int kt = 0; kt < 8; ++kt) {
+        const H16 sb = SH2ToWmmaB(S_h2[kt], half_w);
+        const H16 qa0 = LdKSwiz128(s_Q, col, kt * 16);
+        const H16 qa1 = LdKSwiz128(s_Q, 16 + col, kt * 16);
+        y0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa0, sb, y0);
+        y1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa1, sb, y1);
+      }
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        y0[i] *= s_eg[half_w + 2 * i];
+        y1[i] *= s_eg[16 + half_w + 2 * i];
+      }
+      const H16 u0b = LdStrided16(s_UT, w * 16 + col, U_STR, 0);
+      const H16 u1b = LdStrided16(s_UT, w * 16 + col, U_STR, 16);
+      const H16 a00 = LdStrided16(s_A, col, LA_STR, 0);
+      const H16 a10 = LdStrided16(s_A, 16 + col, LA_STR, 0);
+      const H16 a11 = LdStrided16(s_A, 16 + col, LA_STR, 16);
+      y0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a00, u0b, y0);
+      y1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a10, u0b, y1);
+      y1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a11, u1b, y1);
+
+      __half* y_dst =
+          y_ring + static_cast<std::size_t>(c & 3) * (BT * 128) + v_blk + w * 16 + col;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r0i = half_w + 2 * i;
+        if (r0i < clen) y_dst[r0i * 128] = __float2half_rn(y0[i]);
+        const int r1i = 16 + r0i;
+        if (r1i < clen) y_dst[r1i * 128] = __float2half_rn(y1[i]);
+      }
+    }
+    publish(c + 1);
+
+    // Transpose scaled K_end into s_Q and update S_h2 in-place
+    {
+      const int k_idx = tid;
+      const int sw = (k_idx & 3) << 3;
+#pragma unroll 1
+      for (int blk = 0; blk < 32; blk += 8) {
+        __half2 h2[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int t0i = blk + 2 * j, t1i = t0i + 1;
+          const float f0 =
+              __half2float(s_K[t0i * 128 + Swiz128(t0i, k_idx)]) * s_end_sc[t0i];
+          const float f1 =
+              __half2float(s_K[t1i * 128 + Swiz128(t1i, k_idx)]) * s_end_sc[t1i];
+          h2[j] = __floats2half2_rn(f0, f1);
+        }
+        *reinterpret_cast<uint4*>(s_Q + k_idx * 32 + (blk ^ sw)) =
+            *reinterpret_cast<const uint4*>(h2);
+      }
+    }
+    __syncthreads();
+    {
+      const float end_decay = s_eg[clen - 1];
+      const H16 u0b = LdStrided16(s_UT, w * 16 + col, U_STR, 0);
+      const H16 u1b = LdStrided16(s_UT, w * 16 + col, U_STR, 16);
+#pragma unroll 1
+      for (int kt = 0; kt < 8; ++kt) {
+        F8 acc = SH2ToF8(S_h2[kt], end_decay);
+        const int k_row = kt * 16 + col;
+        const int sw = (k_row & 3) << 3;
+        H16 ka0, ka1;
+        auto* d0 = reinterpret_cast<uint4*>(&ka0);
+        auto* d1 = reinterpret_cast<uint4*>(&ka1);
+        d0[0] = *reinterpret_cast<const uint4*>(s_Q + k_row * 32 + (0 ^ sw));
+        d0[1] = *reinterpret_cast<const uint4*>(s_Q + k_row * 32 + (8 ^ sw));
+        d1[0] = *reinterpret_cast<const uint4*>(s_Q + k_row * 32 + (16 ^ sw));
+        d1[1] = *reinterpret_cast<const uint4*>(s_Q + k_row * 32 + (24 ^ sw));
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka0, u0b, acc);
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(ka1, u1b, acc);
+        F8ToSH2(acc, S_h2[kt]);
+      }
+    }
+
+    // Store checkpoint state if this chunk ends on a checkpoint boundary
+    const std::uint32_t tok_done = static_cast<std::uint32_t>(r0 + clen);
+    while (next_cp < checkpoint.count && checkpoint.tokens[next_cp] == tok_done) {
+      float* cp_state_h =
+          checkpoint.state[next_cp] + static_cast<std::size_t>(h) * 128 * 128;
+#pragma unroll 1
+      for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const __half2 h2 = __builtin_bit_cast(__half2, S_h2[kt][i]);
+          const float2 fv = __half22float2(h2);
+          cp_state_h[v_col * 128 + (kt * 16 + half_w + 4 * i)] = fv.x;
+          cp_state_h[v_col * 128 + (kt * 16 + half_w + 4 * i + 2)] = fv.y;
+        }
+      }
+      ++next_cp;
+    }
+
+    if (c > 0) {
+      wait_partner(c);
+      gate_chunk(c - 1, prev_r0, prev_clen);
+    }
+    prev_r0 = r0;
+    prev_clen = clen;
+    r0 += clen;
+    ++c;
+    __syncthreads();
+  }
+
+  if (c > 0) {
+    wait_partner(c);
+    gate_chunk(c - 1, prev_r0, prev_clen);
+  }
+
+  // Write final state_h[v_col][k_row]
+#pragma unroll 1
+  for (int kt = 0; kt < 8; ++kt) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const __half2 h2 = __builtin_bit_cast(__half2, S_h2[kt][i]);
+      const float2 fv = __half22float2(h2);
+      state_h[v_col * 128 + (kt * 16 + half_w + 4 * i)] = fv.x;
+      state_h[v_col * 128 + (kt * 16 + half_w + 4 * i + 2)] = fv.y;
+    }
+  }
+}
+
+inline bool GdnWyWmmaEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_GDN_WY_WMMA");
+    return v != nullptr && std::string_view(v) == "1";
+  }();
+  return enabled;
+}
+
+inline unsigned long long* GdnWyProgBuf() {
+  static unsigned long long* buf = [] {
+    unsigned long long* p = nullptr;
+    if (hipMalloc(&p, 64 * sizeof(unsigned long long)) == hipSuccess) {
+      (void)hipMemset(p, 0, 64 * sizeof(unsigned long long));
+    }
+    return p;
+  }();
+  return buf;
+}
+
+inline unsigned NextGdnWyGen() {
+  static unsigned gen = 0;
+  ++gen;
+  if (gen == 0) gen = 1;
+  return gen;
+}
+}  // namespace gdn_wy
+
 bool GatedDeltaNet(
     const float* qkv, std::uint32_t qkv_stride, const float* z,
     std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
@@ -13986,15 +14682,47 @@ bool GatedDeltaNet(
     const bool blocked = panel_output != nullptr;
     if (panel_output)
       *panel_output = true;
-    const auto job =
-        checkpoint.count
-            ? GdnConvolvedCheckpointsKernel<GdnOutput::kHalf, true, false>
-            : GdnConvolvedPrefillKernel<GdnOutput::kHalf, true, false>;
-    hipLaunchKernelGGL(job, dim3(v_heads), dim3(256), 0, stream, qkv_half,
-                       conv_w, conv_state, alpha_beta, a, dt, z, z_stride,
-                       norm_w, state, out, out_q8, out_half, nullptr,
-                       out_half_stride, n_tokens, k_heads, v_heads, eps,
-                       checkpoint, z_half, blocked);
+    unsigned long long* wy_prog =
+        (gdn_wy::GdnWyWmmaEnabled() && qn != nullptr &&
+         kn != nullptr && raw != nullptr)
+            ? gdn_wy::GdnWyProgBuf()
+            : nullptr;
+    if (wy_prog != nullptr) {
+      static bool wy_logged = false;
+      if (!wy_logged) {
+        wy_logged = true;
+        std::fprintf(stderr, "[GDN_WY_WMMA] active n=%u cp=%u blocked=%d\n",
+                     n_tokens, checkpoint.count, blocked ? 1 : 0);
+      }
+      auto* q_h = reinterpret_cast<__half*>(qn);
+      auto* k_h = reinterpret_cast<__half*>(kn);
+      auto* y_ring = reinterpret_cast<__half*>(raw);
+      hipLaunchKernelGGL(gdn_wy::GdnWyPrepQkKernel,
+                         dim3(k_heads, (n_tokens + 31u) / 32u), dim3(128), 0,
+                         stream, qkv_half, conv_w, conv_state, q_h, k_h,
+                         static_cast<int>(n_tokens), eps);
+      if (checkpoint.count > 0) {
+        hipLaunchKernelGGL(gdn_wy::GdnWyCheckpointHistoryKernel,
+                           dim3(channels / 256), dim3(256), 0, stream,
+                           qkv_half, conv_state, checkpoint);
+      }
+      const unsigned gen = gdn_wy::NextGdnWyGen();
+      hipLaunchKernelGGL(gdn_wy::GdnWyWmmaPrefillKernel, dim3(v_heads * 2),
+                         dim3(128), 0, stream, qkv_half, conv_w, conv_state,
+                         q_h, k_h, alpha_beta, a, dt, z_half, norm_w, state,
+                         out_half, y_ring, wy_prog, gen,
+                         static_cast<int>(n_tokens), eps, blocked, checkpoint);
+    } else {
+      const auto job =
+          checkpoint.count
+              ? GdnConvolvedCheckpointsKernel<GdnOutput::kHalf, true, false>
+              : GdnConvolvedPrefillKernel<GdnOutput::kHalf, true, false>;
+      hipLaunchKernelGGL(job, dim3(v_heads), dim3(256), 0, stream, qkv_half,
+                         conv_w, conv_state, alpha_beta, a, dt, z, z_stride,
+                         norm_w, state, out, out_q8, out_half, nullptr,
+                         out_half_stride, n_tokens, k_heads, v_heads, eps,
+                         checkpoint, z_half, blocked);
+    }
   }
   if (!join_conv && !convolved && !fused_decode) {
     if (saved_history) {
