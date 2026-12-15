@@ -1166,9 +1166,11 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req) {
         if (hipStreamEndCapture(s, &cap_graph) == hipSuccess &&
             cap_graph != nullptr) {
           hipGraphExec_t new_exec = nullptr;
-          if (hipGraphInstantiate(&new_exec, cap_graph, nullptr, nullptr, 0) ==
-                  hipSuccess &&
-              new_exec != nullptr) {
+          const hipError_t inst_err =
+              hipGraphInstantiate(&new_exec, cap_graph, nullptr, nullptr, 0);
+          // ROCm 10.1/10.2 bug workaround (gufo PR #1935 / ROCm/rocm-systems#15758).
+          (void)hipStreamQuery(nullptr);
+          if (inst_err == hipSuccess && new_exec != nullptr) {
             std::size_t victim = 0;
             for (std::size_t i = 0; i < Impl::kProposeGraphCap; ++i) {
               if (D.graph_cache_[i].exec == nullptr) {

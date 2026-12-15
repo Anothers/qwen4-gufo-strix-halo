@@ -6105,6 +6105,10 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
       const bool instantiated =
           Check(hipGraphInstantiate(&exec, captured, nullptr, nullptr, 0),
                 "graph instantiate", error_msg);
+      // ROCm 10.1/10.2 bug workaround (gufo PR #1935 / ROCm/rocm-systems#15758):
+      // hipGraphInstantiate leaves the null stream fence dirty, forcing a
+      // system-scope barrier on later eager launches until queried.
+      (void)hipStreamQuery(nullptr);
       (void)hipGraphDestroy(captured);
       if (!instantiated) {
         return false;

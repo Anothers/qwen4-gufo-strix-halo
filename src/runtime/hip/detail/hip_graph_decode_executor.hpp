@@ -97,6 +97,8 @@ public:
     }
 
     err = hipGraphInstantiate(&instance_, graph_, nullptr, nullptr, 0);
+    // ROCm 10.1/10.2 bug workaround (gufo PR #1935 / ROCm/rocm-systems#15758).
+    (void)hipStreamQuery(nullptr);
     if (err != hipSuccess || instance_ == nullptr) {
       if (instance_ != nullptr) {
         (void)hipGraphExecDestroy(instance_);
