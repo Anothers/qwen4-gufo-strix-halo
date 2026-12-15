@@ -5593,7 +5593,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
     std::uint32_t first_query_group = 0,
     __half* __restrict__ out_half = nullptr, bool blocked = false,
-    std::uint32_t blocked_row_base = 0) {
+    std::uint32_t blocked_row_base = 0, std::uint32_t union_cap = 0) {
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
@@ -5658,7 +5658,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
 
   // K and V^T have their own buffers so the next tile's S overlaps this
   // tile's PV (see the key sweep below).
-  __shared__ __half k_lds[kKeys * kWmmaKStride];
+  __shared__ __attribute__((aligned(16))) __half k_lds[kKeys * kWmmaKStride];
   __shared__ __attribute__((aligned(16))) __half v_lds[kHeadDim * kVtStride];
   // Pad score rows for the four-lane softmax reads and probability rows
   // for the WMMA fragments. Both transposes otherwise repeat LDS banks.
@@ -5870,6 +5870,68 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         for (unsigned first = 0; first < word_count; first += kWmmaPassWords) {
           load_pass(first);
           store_words();
+        }
+      }
+    }
+    if constexpr (kPackHeads && kQueryHeads == 16) {
+      if (union_cap > 0) {
+        static_assert(kQueryRows == 4, "the union cap ranks four-query tiers");
+        __syncthreads();  // the list is complete
+        // Reuse idle k_lds (8448 B >= 2112 uint32) for zero extra LDS cost.
+        unsigned* kept_list = reinterpret_cast<unsigned*>(k_lds);
+        const unsigned per = (selected + 255) / 256;
+        const unsigned lo = min(selected, tid * per);
+        const unsigned hi = min(selected, lo + per);
+        const auto entry_tier = [&](unsigned e) -> unsigned {
+          if ((e & ((1u << kMemberShift) - 1u)) >= tail_block)
+            return 5;
+          return __popc(e >> kMemberShift);
+        };
+        unsigned c[6] = {};
+        if (compact) {
+          for (unsigned i = lo; i < hi; ++i)
+            ++c[entry_tier(union_words[i])];
+        }
+        unsigned p12 = 0, p34 = 0;
+        const unsigned t12 = scan_counts(c[1] | (c[2] << 16), &p12);
+        __syncthreads();
+        const unsigned t34 = scan_counts(c[3] | (c[4] << 16), &p34);
+        __syncthreads();
+        const unsigned total[5] = {0, t12 & 0xFFFFu, t12 >> 16, t34 & 0xFFFFu,
+                                   t34 >> 16};
+        const unsigned before[5] = {0, p12 & 0xFFFFu, p12 >> 16, p34 & 0xFFFFu,
+                                    p34 >> 16};
+        const unsigned sel = total[1] + total[2] + total[3] + total[4];
+        if (compact && sel > union_cap) {
+          unsigned cut = 0, quota = 0, kept_above = 0;
+          for (unsigned t = 4; t >= 1; --t) {
+            if (kept_above + total[t] >= union_cap) {
+              cut = t;
+              quota = union_cap - kept_above;
+              break;
+            }
+            kept_above += total[t];
+          }
+          unsigned rank = before[cut];
+          unsigned keep_count = 0;
+          for (unsigned i = lo; i < hi; ++i) {
+            const unsigned t = entry_tier(union_words[i]);
+            keep_count += (t > cut || (t == cut && rank++ < quota)) ? 1u : 0u;
+          }
+          unsigned dst = 0;
+          const unsigned kept = scan_counts(keep_count, &dst);
+          rank = before[cut];
+          for (unsigned i = lo; i < hi; ++i) {
+            const unsigned e = union_words[i];
+            const unsigned t = entry_tier(e);
+            if (t > cut || (t == cut && rank++ < quota))
+              kept_list[dst++] = e;
+          }
+          __syncthreads();
+          for (unsigned i = tid; i < kept; i += 256)
+            union_words[i] = kept_list[i];
+          selected = kept;
+          __syncthreads();
         }
       }
     }
@@ -6368,7 +6430,7 @@ __launch_bounds__(256, 2) __global__ void CompactAttentionKernel(
     float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
     std::uint32_t first_query_group = 0,
     __half* __restrict__ out_half = nullptr, bool blocked = false,
-    std::uint32_t blocked_row_base = 0) {
+    std::uint32_t blocked_row_base = 0, std::uint32_t union_cap = 0) {
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
@@ -6433,7 +6495,7 @@ __launch_bounds__(256, 2) __global__ void CompactAttentionKernel(
 
   // K and V^T have their own buffers so the next tile's S overlaps this
   // tile's PV (see the key sweep below).
-  __shared__ __half k_lds[kKeys * kWmmaKStride];
+  __shared__ __attribute__((aligned(16))) __half k_lds[kKeys * kWmmaKStride];
   __shared__ __attribute__((aligned(16))) __half v_lds[kHeadDim * kVtStride];
   // Pad score rows for the four-lane softmax reads and probability rows
   // for the WMMA fragments. Both transposes otherwise repeat LDS banks.
@@ -6646,6 +6708,78 @@ __launch_bounds__(256, 2) __global__ void CompactAttentionKernel(
     else {
       if (tid < word_count)
         __builtin_memcpy(union_words + 2 * tid, &local_words[0], 4);
+    }
+    if constexpr (kPackHeads && kQueryHeads == 16) {
+      if (union_cap > 0) {
+        static_assert(kQueryRows == 4, "the union cap ranks four-query tiers");
+        __syncthreads();  // the list is complete
+        // Reuse idle k_lds (8448 B >= 4224 uint16) for zero extra LDS cost.
+        std::uint16_t* kept_list = reinterpret_cast<std::uint16_t*>(k_lds);
+        const unsigned per = (selected + 255) / 256;
+        const unsigned lo = min(selected, tid * per);
+        const unsigned hi = min(selected, lo + per);
+        const auto entry_tier = [&](unsigned idx, unsigned e) -> unsigned {
+          const unsigned blk = (e & 4095u) | (idx >= high_index ? 4096u : 0u);
+          if (blk >= tail_block)
+            return 5;
+          return __popc(e >> kMemberShift);
+        };
+        unsigned c[6] = {};
+        if (compact) {
+          for (unsigned i = lo; i < hi; ++i)
+            ++c[entry_tier(i, union_words[i])];
+        }
+        unsigned p12 = 0, p34 = 0;
+        const unsigned t12 = scan_counts(c[1] | (c[2] << 16), &p12);
+        __syncthreads();
+        const unsigned t34 = scan_counts(c[3] | (c[4] << 16), &p34);
+        __syncthreads();
+        const unsigned total[5] = {0, t12 & 0xFFFFu, t12 >> 16, t34 & 0xFFFFu,
+                                   t34 >> 16};
+        const unsigned before[5] = {0, p12 & 0xFFFFu, p12 >> 16, p34 & 0xFFFFu,
+                                    p34 >> 16};
+        const unsigned sel = total[1] + total[2] + total[3] + total[4];
+        if (compact && sel > union_cap) {
+          unsigned cut = 0, quota = 0, kept_above = 0;
+          for (unsigned t = 4; t >= 1; --t) {
+            if (kept_above + total[t] >= union_cap) {
+              cut = t;
+              quota = union_cap - kept_above;
+              break;
+            }
+            kept_above += total[t];
+          }
+          unsigned rank = before[cut];
+          unsigned keep_count = 0;
+          unsigned keep_lo_count = 0;
+          for (unsigned i = lo; i < hi; ++i) {
+            const unsigned t = entry_tier(i, union_words[i]);
+            const bool k = (t > cut || (t == cut && rank++ < quota));
+            keep_count += k ? 1u : 0u;
+            keep_lo_count += (k && i < high_index) ? 1u : 0u;
+          }
+          unsigned dst_pack = 0;
+          const unsigned kept_pack =
+              scan_counts(keep_count | (keep_lo_count << 16), &dst_pack);
+          const unsigned kept = kept_pack & 0xFFFFu;
+          const unsigned new_high_index = kept_pack >> 16;
+          unsigned dst = dst_pack & 0xFFFFu;
+          rank = before[cut];
+          for (unsigned i = lo; i < hi; ++i) {
+            const unsigned e = union_words[i];
+            const unsigned t = entry_tier(i, e);
+            if (t > cut || (t == cut && rank++ < quota))
+              kept_list[dst++] = static_cast<std::uint16_t>(e);
+          }
+          __syncthreads();
+          for (unsigned i = tid; i < kept; i += 256)
+            union_words[i] = kept_list[i];
+          selected = kept;
+          if constexpr (!limited)
+            high_index = new_high_index;
+          __syncthreads();
+        }
+      }
     }
     __syncthreads();
   }
@@ -16033,6 +16167,16 @@ static void LaunchWmmaCausalAttention(
     std::uint32_t blocked_row_base) {
   constexpr std::uint32_t kGqa = kQueryHeads / kWmmaKvHeads;
   if (mask != nullptr) {
+    static const std::uint32_t kUnionCap = []() -> std::uint32_t {
+      const char* e = std::getenv("GUFO_SPARSE_UNION_CAP");
+      std::uint32_t cap = 640U;
+      if (e != nullptr && e[0] != 0) {
+        const long v = std::strtol(e, nullptr, 10);
+        cap = v <= 0 ? 0U : static_cast<std::uint32_t>(v > 2048 ? 2048 : v);
+      }
+      std::fprintf(stderr, "[SPARSE_UNION_CAP] cap=%u\n", cap);
+      return cap;
+    }();
     constexpr std::uint32_t kPackedQueries = 4;
     const std::uint32_t first_group =
         last_only ? (n_tokens - 1) / kPackedQueries : 0;
@@ -16050,14 +16194,14 @@ static void LaunchWmmaCausalAttention(
                              grid, dim3(kThreads), 0, stream, q, gate, k_cache,
                              v_cache, mask, mask_words, out, start_pos,
                              n_tokens, first_group, out_half, blocked,
-                             blocked_row_base);
+                             blocked_row_base, kUnionCap);
         } else {
           hipLaunchKernelGGL((CompactAttentionKernel<kPackedQueries, kWmmaKeys,
                                                      true, kQueryHeads, false>),
                              grid, dim3(kThreads), 0, stream, q, gate, k_cache,
                              v_cache, mask, mask_words, out, start_pos,
                              n_tokens, first_group, out_half, blocked,
-                             blocked_row_base);
+                             blocked_row_base, kUnionCap);
         }
         return;
       }
@@ -16066,7 +16210,8 @@ static void LaunchWmmaCausalAttention(
                                                   true, kQueryHeads>),
                        grid, dim3(kThreads), 0, stream, q, gate, k_cache,
                        v_cache, mask, mask_words, out, start_pos, n_tokens,
-                       first_group, out_half, blocked, blocked_row_base);
+                       first_group, out_half, blocked, blocked_row_base,
+                       kUnionCap);
     return;
   }
   const std::uint32_t first_group =
