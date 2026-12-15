@@ -3,6 +3,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <variant>
@@ -26,6 +27,8 @@ inline constexpr std::size_t kPrefillUnitTokens = 512;
 /// is split only by the time passes like it spent on a context as deep.
 inline constexpr std::chrono::milliseconds kTargetDecoderWait{250};
 
+inline constexpr std::size_t kPrefillAging = 2;
+
 struct PolicyOptions {
   /// The runner's profile; every field must be at least one.
   TextSchedulingProfile profile{};
@@ -43,6 +46,8 @@ struct PrefillingRequest {
   std::size_t remaining_tokens{0};
   /// Tokens already in its context: the depth its next pass attends over.
   std::size_t position{0};
+  std::size_t waited_tokens{0};
+  std::uint64_t arrival{0};
 };
 
 struct DecodingRequest {
@@ -117,6 +122,9 @@ public:
   /// without decoders.
   [[nodiscard]] std::optional<DecodeWork> BetweenGroups(
       std::span<const DecodingRequest> decoding) const;
+
+  [[nodiscard]] std::size_t NextPrefill(
+      std::span<const PrefillingRequest> prefilling) const;
 
 private:
   [[nodiscard]] std::size_t LayerGroups(const PrefillRate& rate,

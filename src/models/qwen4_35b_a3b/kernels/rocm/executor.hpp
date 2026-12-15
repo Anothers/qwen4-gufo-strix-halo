@@ -1009,6 +1009,9 @@ private:
                 std::size_t b_bytes = 0) const;
   /// Orders the main stream after the queued prefetches.
   void JoinPrefetch() const;
+  /// Reads the first layer's leading weights on step_stream_ after the
+  /// queued pass while the host samples/prepares the next target step.
+  void PrefetchStep() const;
   /// Orders the main stream after the work queued on side_stream_.
   bool JoinSide(std::string* error_msg) const;
   /// Routing, then the MoeFfn stage (stages_).
@@ -1197,6 +1200,9 @@ private:
   /// while short latency-bound kernels leave DRAM idle.
   hipStream_t prefetch_stream_{nullptr};
   hipEvent_t prefetch_fork_{nullptr};
+  hipStream_t step_stream_{nullptr};
+  hipEvent_t step_fork_{nullptr};
+  mutable bool step_prefetch_{false};
   hipEvent_t prefetch_done_{nullptr};
   mutable bool prefetch_pending_{false};
   /// Set with decode_overlap_ (Create): both depend on cheap cross-stream

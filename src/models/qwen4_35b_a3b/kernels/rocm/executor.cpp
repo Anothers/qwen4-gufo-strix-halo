@@ -1168,7 +1168,7 @@ Executor::~Executor() {
   if (dense_w_buf_ != nullptr) (void)hipFree(dense_w_buf_);
   if (dense_out_buf_ != nullptr) (void)hipFree(dense_out_buf_);
   for (hipEvent_t event :
-       {side_start_, side_done_, prefetch_fork_, prefetch_done_}) {
+       {side_start_, side_done_, prefetch_fork_, prefetch_done_, step_fork_}) {
     if (event != nullptr)
       (void)hipEventDestroy(event);
   }
@@ -1176,6 +1176,8 @@ Executor::~Executor() {
     (void)hipStreamDestroy(side_stream_);
   if (prefetch_stream_ != nullptr)
     (void)hipStreamDestroy(prefetch_stream_);
+  if (step_stream_ != nullptr)
+    (void)hipStreamDestroy(step_stream_);
   if (stream_ != nullptr) {
     q4n_mmq_release_stream(stream_);
     (void)hipStreamDestroy(stream_);
@@ -1244,7 +1246,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       !Check(hipEventCreateWithFlags(&e->prefetch_fork_, hipEventDisableTiming),
              "prefetch fork event", error_msg) ||
       !Check(hipEventCreateWithFlags(&e->prefetch_done_, hipEventDisableTiming),
-             "prefetch join event", error_msg)) {
+             "prefetch join event", error_msg) ||
+      !Check(hipStreamCreate(&e->step_stream_), "step prefetch stream",
+             error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->step_fork_, hipEventDisableTiming),
+             "step prefetch event", error_msg)) {
     return nullptr;
   }
   if (hipblasCreate(&e->blas_) != HIPBLAS_STATUS_SUCCESS ||
@@ -5269,6 +5275,36 @@ void Executor::Prefetch(std::uint32_t n_tokens, const DeviceTensor* a,
   prefetch_pending_ = true;
 }
 
+void Executor::PrefetchStep() const {
+  if (!decode_prefetch_ || step_stream_ == nullptr || step_fork_ == nullptr)
+    return;
+  const auto& layers = model_->layers();
+  if (layers.empty())
+    return;
+  const DeviceLayer& l = layers.front();
+  PrefetchRanges ranges;
+  const auto add = [&](const DeviceTensor* w, std::size_t bytes) {
+    if (w == nullptr || w->empty() || ranges.count == PrefetchRanges::kMax)
+      return;
+    const std::size_t total = WeightBytes(*w);
+    bytes = std::min(bytes, total) / 16 * 16;
+    if (bytes == 0)
+      return;
+    ranges.data[ranges.count] = w->data;
+    ranges.bytes[ranges.count++] = bytes;
+  };
+  constexpr std::size_t kStepPrefetchMixerBytes = std::size_t{8} << 20;
+  constexpr std::size_t kStepPrefetchInputBytes = std::size_t{16} << 20;
+  constexpr std::uint32_t kStepPrefetchBlocks = 80;
+  add(&l.hc_attn.down, kStepPrefetchMixerBytes);
+  add(&l.hc_attn.up, kStepPrefetchMixerBytes);
+  add(l.linear ? &l.ssm_in : &l.attn_qkv, kStepPrefetchInputBytes);
+  if (ranges.count == 0 || hipEventRecord(step_fork_, stream_) != hipSuccess ||
+      hipStreamWaitEvent(step_stream_, step_fork_, 0) != hipSuccess)
+    return;
+  PrefetchRangesKernelLaunch(ranges, kStepPrefetchBlocks, step_stream_);
+}
+
 void Executor::JoinPrefetch() const {
   if (!prefetch_pending_)
     return;
@@ -6125,6 +6161,8 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     }
     session.warmed_.insert(key);
   }
+  if (synchronize && std::exchange(step_prefetch_, false))
+    PrefetchStep();
   return !synchronize ||
          Check(hipStreamSynchronize(stream_), "forward", error_msg);
 }
@@ -6457,6 +6495,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                                  active_igv == InGraphVerify::kNone;
   const auto t_body0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const bool was_graph_hit = graph && session.graphs_.contains(key);
+  step_prefetch_ = graph && decode_prefetch_ && !speculative && n == 1;
   if (!Run(session, key, graph && !OpProfEnabled(), body, error_msg, !defer_verify_sync)) {
     return false;
   }
@@ -8880,6 +8919,8 @@ bool Executor::MtpForward(Session& session,
                    graph ? graph_pool : pool, hidden_source, output.trace,
                    output.kv_only, subset);
   };
+  step_prefetch_ = graph && decode_prefetch_ &&
+                   (output.token != nullptr || output.candidates != nullptr);
   if (!Run(session, key, graph, body, error_msg)) {
     return false;
   }
