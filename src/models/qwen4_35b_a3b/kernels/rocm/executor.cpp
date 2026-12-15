@@ -3437,8 +3437,13 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   // Model geometry and Q8_0 projections only: a mixer in another format
   // keeps the separate kernels.
   const Config& c = config();
+  static const bool allow_hc12 = [] {
+    const char* v = std::getenv("GUFO_BATCH_HC12");
+    return v == nullptr || v[0] != '0';
+  }();
   const std::uint32_t limit =
-      batch_mixer_rows_ && c.hc_low_rank <= 256 ? kFusedMixerRows : kVecBatch;
+      allow_hc12 && batch_mixer_rows_ && c.hc_low_rank <= 256 ? kFusedMixerRows
+                                                              : kVecBatch;
   return hc_fused_state_ != nullptr && !prefill_phase &&
          n_tokens <= limit && c.hc_count == 4 &&
          ((c.hidden_size == 2560 && c.hc_low_rank == 320) ||
@@ -3449,6 +3454,7 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
 }
 
 static bool HcF16DownEnabled();
+static bool NtResStoreEnabled();
 
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, const DeviceMixer* next) const {
@@ -3498,7 +3504,7 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
             deferred ? s_.block_out : nullptr,
             deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
             moe_indexed ? s_.rows_slot : nullptr, shexp_half, res_bf16_,
-            deferred ? block_half : HcRow::F32)) {
+            deferred ? block_half : HcRow::F32, NtResStoreEnabled())) {
       inject_fused_ = fused_w;
       xn_q8_skipped_ = skip_xn_q8;
       return;
@@ -3592,8 +3598,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
 
 bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                      float* mixed, float* inject, std::uint32_t n_tokens,
-                     std::string* error_msg, bool half_only,
-                     bool no_f32) const {
+                     std::string* error_msg, bool half_only, bool no_f32,
+                     bool no_q8) const {
   const Config& c = config();
   mixed_q8_ready_ = {};  // `mixed` is rewritten below
   if (pending_combine_.mixer != nullptr) {
@@ -3780,12 +3786,13 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                                 mix_next_->f16_merged_data,
                                 static_cast<const __half*>(s_.x_half), n_tokens)
                           : nullptr;
+      const bool skip_q8 = half_only || no_q8;
       if (!HcMixF16Gemm(m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
                         s_.xn_half,
                         fused_inject && !inject_done ? m.inject.f32() : nullptr,
                         half_only || no_f32 ? nullptr : mixed,
                         static_cast<__half*>(s_.x_half),
-                        half_only ? nullptr : s_.x_q8t, inject, n_tokens,
+                        skip_q8 ? nullptr : s_.x_q8t, inject, n_tokens,
                         c.hidden_size, c.hc_low_rank, stream_, extra)) {
         AssignError(error_msg, "fused HC projection failed");
         return false;
@@ -3802,7 +3809,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       half_rows_ = n_tokens;
       half_cols_ = c.hidden_size;
       half_bf16_ = false;
-      if (!half_only || !fused_projection) {
+      if (!(half_only || no_q8) || !fused_projection) {
         q8t_src_ = mixed;
         q8t_rows_ = n_tokens;
         q8t_cols_ = c.hidden_size;
@@ -3840,6 +3847,210 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   }
   return true;
 }
+
+static std::uint32_t HcStripTokens() {
+  static const std::uint32_t strip = [] {
+    const char* v = std::getenv("GUFO_HC_STRIP");
+    if (v != nullptr && v[0] != '\0') {
+      const long parsed = std::strtol(v, nullptr, 10);
+      if (parsed <= 0) return 0U;
+      return static_cast<std::uint32_t>(parsed);
+    }
+    return 0U;
+  }();
+  return strip;
+}
+
+static bool NtResStoreEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_NT_RES");
+    return v == nullptr || v[0] != '0';
+  }();
+  return enabled;
+}
+
+bool Executor::CanStripCombineHcMix(const DeviceMixer& m,
+                                    std::uint32_t n_tokens) const {
+  const std::uint32_t strip = HcStripTokens();
+  if (strip < 128 || strip % 128 != 0) return false;
+  const Config& c = config();
+  if (!prefill_phase || !wide_mixer_ || !MatrixRows(n_tokens) ||
+      n_tokens < strip + 96 || n_tokens > options_.max_batch || capturing_ ||
+      moe_vec_pending_ || HcF16DownEnabled() || c.hc_count != 4 ||
+      c.hidden_size % 64 != 0 || c.hc_low_rank % 64 != 0 ||
+      c.hidden_size > model_->max_half_cols()) {
+    return false;
+  }
+  if (m.norm.empty() || m.down.type != GgmlType::kQ8_0 ||
+      m.down.rows != c.hc_low_rank || m.down.cols != c.HcDim() ||
+      m.up.type != GgmlType::kQ8_0 || m.up.rows != c.HcDim() ||
+      m.up.cols != c.hc_low_rank) {
+    return false;
+  }
+  if (!m.inject.empty() && m.inject.type != GgmlType::kF32) return false;
+  if (inject_parts_ != HcInjectPartsVec4(c.hidden_size)) return false;
+  return true;
+}
+
+bool Executor::CombineAndHcMixStripped(float* res, const DeviceMixer& m,
+                                       const float* inject_w, float* mixed,
+                                       float* inject, std::uint32_t n_tokens,
+                                       std::string* error_msg, bool half_only,
+                                       bool no_f32, bool no_q8) const {
+  const Config& c = config();
+  const std::uint32_t H = c.hidden_size;
+  const std::uint32_t hc_dim = c.HcDim();
+  const std::uint32_t used = c.num_experts_used;
+  const std::uint32_t strip = HcStripTokens();
+  const float* gamma = m.norm.f32();
+  const bool fused_inject = !m.inject.empty() && m.inject.type == GgmlType::kF32;
+  const float* fused_w_cand = (inject == s_.inject && fused_inject) ? inject_w : nullptr;
+  const bool defer = std::exchange(defer_residual_, false);
+  const bool deferred = std::exchange(res_deferred_, false);
+  const auto block_half = std::exchange(block_out_half_, HcRow::F32);
+  const bool moe_now = std::exchange(moe_pending_, false);
+  const bool moe_indexed = moe_now ? std::exchange(moe_indexed_, false) : false;
+  const auto shexp_half = moe_now ? std::exchange(shexp_out_half_, HcRow::F32) : HcRow::F32;
+  const std::uint32_t in_inject_parts = inject_parts_;
+  const bool nt_res = NtResStoreEnabled();
+
+  auto advance_row = [](const float* p, HcRow fmt, std::size_t row_off,
+                        std::size_t dim) -> const float* {
+    if (p == nullptr) return nullptr;
+    if (fmt != HcRow::F32) {
+      return reinterpret_cast<const float*>(
+          reinterpret_cast<const std::uint16_t*>(p) + row_off * dim);
+    }
+    return p + row_off * dim;
+  };
+  auto advance_res = [&](std::size_t row_off) -> float* {
+    if (res_bf16_) {
+      return reinterpret_cast<float*>(
+          reinterpret_cast<std::uint16_t*>(res) + row_off * hc_dim);
+    }
+    return res + row_off * hc_dim;
+  };
+
+  __half* extra =
+      n_tokens == 4096 && mix_next_ && mix_next_->f16_merged_data &&
+              blaslt_ != nullptr
+          ? blaslt_->panels_.PrepareMix(
+                mix_next_->f16_merged_data,
+                static_cast<const __half*>(s_.x_half), n_tokens)
+          : nullptr;
+  const bool skip_q8 = half_only || no_q8;
+
+  inject_fused_ = nullptr;
+  xn_half_ = true;
+  xn_q8_ready_ = {};
+  xn_q8_skipped_ = false;
+  q8t_src_ = nullptr;
+  half_src_ = nullptr;
+
+  bool all_deferred = false;
+
+  for (std::uint32_t t0 = 0; t0 < n_tokens;) {
+    std::uint32_t len = std::min(strip, n_tokens - t0);
+    if (n_tokens - t0 > strip && n_tokens - (t0 + strip) < 96) {
+      len = n_tokens - t0;
+    }
+    float* res_t = advance_res(t0);
+    float* inj_t = s_.inject + static_cast<std::size_t>(t0) * 4 * in_inject_parts;
+    bool strip_inject_done = false;
+
+    if (moe_now) {
+      const auto* down_base = reinterpret_cast<const __half*>(s_.down_e);
+      const auto* down_t =
+          moe_indexed ? down_base
+                      : down_base + static_cast<std::size_t>(t0) * used * H;
+      const auto* slot_t =
+          moe_indexed ? s_.rows_slot + static_cast<std::size_t>(t0) * used
+                      : nullptr;
+      const float* weights_t = s_.weights + static_cast<std::size_t>(t0) * used;
+      const float* shexp_t = advance_row(s_.shexp_out, shexp_half, t0, H);
+      const float* gate_t =
+          s_.router + c.num_experts +
+          static_cast<std::size_t>(t0) * (c.num_experts + 1);
+      const float* prior_out_t =
+          deferred ? advance_row(s_.block_out, block_half, t0, H) : nullptr;
+      const float* prior_w_t =
+          deferred ? s_.hc_defer_w + static_cast<std::size_t>(t0) * 4 : nullptr;
+      const float* fused_w = deferred ? fused_w_cand : nullptr;
+      if (!HcCombineMoeF16(res_t, down_t, weights_t, shexp_t, gate_t,
+                           c.num_experts + 1, used, inj_t, in_inject_parts,
+                           gamma, s_.xn_half, s_.xn_q8t, len, H, c.hc_count,
+                           c.rms_eps, stream_, prior_out_t, prior_w_t, inj_t,
+                           fused_w, slot_t, shexp_half, res_bf16_,
+                           deferred ? block_half : HcRow::F32, nt_res)) {
+        AssignError(error_msg, "stripped HcCombineMoeF16 failed");
+        return false;
+      }
+      strip_inject_done = (fused_w != nullptr);
+    } else {
+      const auto cur_block_half = deferred ? HcRow::F32 : block_half;
+      if (deferred) {
+        HcApplyDeferred(res_t, advance_row(s_.block_out, block_half, t0, H),
+                        s_.hc_defer_w + static_cast<std::size_t>(t0) * 4, len,
+                        H, stream_, res_bf16_, block_half);
+      }
+      const bool defer_now = defer && c.hc_count == 4;
+      const float* block_t = advance_row(s_.block_out, cur_block_half, t0, H);
+      float* defer_w_t =
+          defer_now ? s_.hc_defer_w + static_cast<std::size_t>(t0) * 4
+                    : nullptr;
+      const bool ok_def = HcCombineF16(
+          res_t, block_t, inj_t, in_inject_parts, gamma, s_.xn_half, s_.xn_q8t,
+          len, H, c.hc_count, c.rms_eps, stream_, defer_w_t, inj_t,
+          defer_now ? fused_w_cand : nullptr, res_bf16_, cur_block_half);
+      all_deferred = ok_def;
+      strip_inject_done = ok_def && (fused_w_cand != nullptr);
+    }
+
+    if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
+                       reinterpret_cast<__half*>(s_.hc_gate), len,
+                       c.hc_low_rank, hc_dim, stream_)) {
+      AssignError(error_msg, "stripped HC down projection failed");
+      return false;
+    }
+    float* mixed_t =
+        (half_only || no_f32) ? nullptr : mixed + static_cast<std::size_t>(t0) * H;
+    auto* x_half_t =
+        static_cast<__half*>(s_.x_half) + static_cast<std::size_t>(t0) * H;
+    void* x_q8t_t = skip_q8 ? nullptr
+                            : static_cast<std::uint8_t*>(s_.x_q8t) +
+                                  Q8TiledBytes(t0, H);
+    float* inj_out_t =
+        inject != nullptr
+            ? inject + static_cast<std::size_t>(t0) * 4 * HcInjectPartsVec4(H)
+            : nullptr;
+    if (!HcMixF16Gemm(m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
+                      s_.xn_half,
+                      fused_inject && !strip_inject_done ? m.inject.f32() : nullptr,
+                      mixed_t, x_half_t, x_q8t_t, inj_out_t, len, H,
+                      c.hc_low_rank, stream_, extra, t0)) {
+      AssignError(error_msg, "stripped HC mix projection failed");
+      return false;
+    }
+    t0 += len;
+  }
+
+  if (!moe_now && all_deferred) {
+    res_deferred_ = true;
+    block_out_half_ = deferred ? HcRow::F32 : block_half;
+  }
+  if (!skip_q8) {
+    q8t_src_ = mixed;
+    q8t_rows_ = n_tokens;
+    q8t_cols_ = H;
+  }
+  half_src_ = mixed;
+  half_rows_ = n_tokens;
+  half_cols_ = H;
+  half_bf16_ = false;
+  inject_parts_ = fused_inject ? HcInjectPartsVec4(H) : 1;
+  return true;
+}
+
 
 bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
                         bool speculative, std::string* error_msg) const {
@@ -6997,6 +7208,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     res_bf16_ = false;
   };
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
+  bool deferred_attn_strip = false;
   const bool op_prof = OpProfEnabled() && (n >= 256 || (!prefill_phase && n_logits > 0));
   auto& op = GetOpProf();
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
@@ -7157,11 +7369,25 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         (l.ssm_alpha_beta.type == GgmlType::kF16 ||
          CanUseHipBlasLtSmallF32(l.ssm_alpha_beta, n)) &&
         l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    const bool attn_no_q8 =
+        !dmtp_mixed_il && prefill_phase && WidePrefill(n) &&
+        n <= options_.max_batch && !speculative &&
+        ((l.linear && CanUseHipBlasLtGdnIn(l, n)) ||
+         (!l.linear && CanUseHipBlasLtAttnQkv(l, n)));
     if (op_prof) op.MarkStart(stream_);
     mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
-    if (!normed) exit_bf16_res();
-    const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject,
-                                n, error_msg, half_only);
+    bool mixed_ok = false;
+    if (deferred_attn_strip) {
+      deferred_attn_strip = false;
+      mixed_ok = CombineAndHcMixStripped(s_.res, l.hc_attn,
+                                         InjectWeights(l.hc_attn), s_.mixed,
+                                         s_.inject, n, error_msg, half_only,
+                                         false, attn_no_q8);
+    } else {
+      if (!normed) exit_bf16_res();
+      mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n,
+                       error_msg, half_only, false, attn_no_q8);
+    }
     mix_next_ = nullptr;
     if (op_prof) op.MarkEnd(OpProfStats::kHcAttn, stream_);
     if (!mixed_ok)
@@ -7248,16 +7474,28 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
            l.shexp_up.type == GgmlType::kQ8_0 &&
            l.shexp_gate.lora == nullptr && l.shexp_up.lora == nullptr);
       if (skipped == 0 && rows == n) enter_bf16_res();
-      if (op_prof) op.MarkStart(stream_);
-      Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
-              &l.hc_ffn);
-      if (op_prof) op.MarkEnd(OpProfStats::kCombine, stream_);
-      if (op_prof) op.MarkStart(stream_);
-      mix_next_ = &l.router;
-      const bool mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject,
-                                  rows, error_msg, ffn_half_only, no_f32);
-      mix_next_ = nullptr;
-      if (op_prof) op.MarkEnd(OpProfStats::kHcFfn, stream_);
+      bool mixed_ok = false;
+      if (CanStripCombineHcMix(l.hc_ffn, rows)) {
+        if (op_prof) op.MarkStart(stream_);
+        mix_next_ = &l.router;
+        mixed_ok = CombineAndHcMixStripped(s_.res, l.hc_ffn,
+                                           InjectWeights(l.hc_ffn), s_.mixed,
+                                           s_.inject, rows, error_msg,
+                                           ffn_half_only, no_f32, false);
+        mix_next_ = nullptr;
+        if (op_prof) op.MarkEnd(OpProfStats::kHcFfn, stream_);
+      } else {
+        if (op_prof) op.MarkStart(stream_);
+        Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
+                &l.hc_ffn);
+        if (op_prof) op.MarkEnd(OpProfStats::kCombine, stream_);
+        if (op_prof) op.MarkStart(stream_);
+        mix_next_ = &l.router;
+        mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows,
+                         error_msg, ffn_half_only, no_f32);
+        mix_next_ = nullptr;
+        if (op_prof) op.MarkEnd(OpProfStats::kHcFfn, stream_);
+      }
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
       moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
@@ -7276,11 +7514,21 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       if (il + 1 < end_layer)
         Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
       // The next layer's mixer follows in this pass (without a PLE step:
-      // next_norm is null before a PLE layer).
-      if (op_prof) op.MarkStart(stream_);
-      Combine(s_.res, next_norm, rows, next_inject,
-              il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
-      if (op_prof) op.MarkEnd(OpProfStats::kCombine, stream_);
+      // next_norm is null before a PLE layer). Defer Combine into layer il+1's
+      // MALL-resident strip-tiled Combine+HcMix when eligible.
+      const bool can_defer_strip =
+          skipped == 0 && rows == n && il + 1 < end_layer &&
+          next_norm != nullptr && !dflash2() &&
+          model_->loop_adapter() == nullptr && !c.IsPleLayer(il + 1) &&
+          CanStripCombineHcMix(layers[il + 1].hc_attn, rows);
+      if (can_defer_strip) {
+        deferred_attn_strip = true;
+      } else {
+        if (op_prof) op.MarkStart(stream_);
+        Combine(s_.res, next_norm, rows, next_inject,
+                il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+        if (op_prof) op.MarkEnd(OpProfStats::kCombine, stream_);
+      }
       return true;
     };
     if (skipped != 0) {

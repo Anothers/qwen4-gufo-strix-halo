@@ -935,7 +935,15 @@ private:
   /// F16 and tiled Q8 copies but skips the F32 rows nothing reads.
   bool HcMix(const DeviceMixer& m, const float* res, bool normed, float* mixed,
              float* inject, std::uint32_t n_tokens, std::string* error_msg,
-             bool half_only = false, bool no_f32 = false) const;
+             bool half_only = false, bool no_f32 = false,
+             bool no_q8 = false) const;
+  bool CanStripCombineHcMix(const DeviceMixer& m,
+                            std::uint32_t n_tokens) const;
+  bool CombineAndHcMixStripped(float* res, const DeviceMixer& m,
+                               const float* inject_w, float* mixed,
+                               float* inject, std::uint32_t n_tokens,
+                               std::string* error_msg, bool half_only = false,
+                               bool no_f32 = false, bool no_q8 = false) const;
   /// Share mixer projections across decode requests without selecting the
   /// prefill arithmetic. Injection rows are compact across the whole batch.
   bool HcMixBatch(const DeviceMixer& m, const float* res, bool normed,

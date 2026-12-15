@@ -5,6 +5,43 @@
 
 #include "src/models/qwen4_35b_a3b/kernels/rocm/pp_tiles.hpp"
 namespace gufo::models::qwen4_35b_a3b::rocm::pp {
+namespace detail {
+inline bool IsLegacyBlasLt100401() {
+  static const bool matched = []() {
+    hipblasLtHandle_t probe = nullptr;
+    if (hipblasLtCreate(&probe) != HIPBLAS_STATUS_SUCCESS)
+      return false;
+    int version = 0;
+    char rev[512] = {};
+    const bool ok =
+        hipblasLtGetVersion(probe, &version) == HIPBLAS_STATUS_SUCCESS &&
+        hipblasLtGetGitRevision(probe, rev) == HIPBLAS_STATUS_SUCCESS &&
+        version == 100401 && std::string_view(rev) == "8d1ae90e";
+    hipblasLtDestroy(probe);
+    return ok;
+  }();
+  return matched;
+}
+
+inline int CanonicalId(int m, int n, int k) {
+  if (n < 512 || n > 4096)
+    return 0;
+  if (m == 2048 && k == 4096)
+    return 2485;
+  if (m == 4096 && k == 2048) {
+    if (n <= 832) return 2433;
+    if (n <= 1088) return 2463;
+    if (n <= 1344) return 2154;
+    if (n <= 2880) return 2149;
+    if (n <= 3392) return 2189;
+    return n <= 3904 ? 2149 : 2147;
+  }
+  if ((m == 8192 || m == 9216) && k == 2048)
+    return n == 512 ? 2445 : (n <= 1024 ? 2150 : 2161);
+  return 0;
+}
+}  // namespace detail
+
 bool Enabled() {
   static const bool enabled = []() {
     hipDeviceProp_t props{};
@@ -14,18 +51,9 @@ bool Enabled() {
         std::string_view(props.gcnArchName).substr(0, 7) != "gfx1151" ||
         props.warpSize != 32)
       return false;
-    // Solution identifiers are local to a particular hipBLASLt build.
-    hipblasLtHandle_t probe = nullptr;
-    if (hipblasLtCreate(&probe) != HIPBLAS_STATUS_SUCCESS)
+    if (const char* v = std::getenv("GUFO_PP_PANEL"); v && v[0] == '0')
       return false;
-    int version = 0;
-    char rev[512] = {};
-    const bool matched =
-        hipblasLtGetVersion(probe, &version) == HIPBLAS_STATUS_SUCCESS &&
-        hipblasLtGetGitRevision(probe, rev) == HIPBLAS_STATUS_SUCCESS &&
-        version == 100401 && std::string_view(rev) == "8d1ae90e";
-    hipblasLtDestroy(probe);
-    return matched;
+    return true;
   }();
   return enabled;
 }
@@ -322,7 +350,9 @@ __half* Workspace::PrepareMix(const void* weights, const __half* x, int n) {
 }
 bool PanelOutput(const Workspace& ws, const void* tensor, int n,
                  int algorithm) {
-  if (!ws.index || !tensor || n != 4096 || algorithm != 2485)
+  const int eff_id =
+      detail::IsLegacyBlasLt100401() ? algorithm : detail::CanonicalId(2048, n, 4096);
+  if (!ws.index || !tensor || n != 4096 || eff_id != 2485)
     return false;
   const auto it = ws.index->find(tensor);
   return it != ws.index->end() && it->second.role == Role::Output;
@@ -330,6 +360,10 @@ bool PanelOutput(const Workspace& ws, const void* tensor, int n,
 Outcome Project(Workspace& ws, const __half*& w, const __half* x, __half* out,
                 int m, int n, int k, int id, hipStream_t stream,
                 bool panel_input) {
+  if (!detail::IsLegacyBlasLt100401()) {
+    const int canon = detail::CanonicalId(m, n, k);
+    if (canon != 0) id = canon;
+  }
   if (!ws.index)
     return panel_input ? Outcome::Error : Outcome::Library;
   const bool ready = ws.next == w && ws.source == x && ws.rows == n;

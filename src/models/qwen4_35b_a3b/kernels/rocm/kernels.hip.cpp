@@ -854,6 +854,20 @@ __device__ __forceinline__ void StoreBf16_4(std::uint16_t* p, float4 v) {
   *reinterpret_cast<uint2*>(p) = u;
 }
 
+__device__ __forceinline__ void StoreBf16_4_NT(std::uint16_t* p, float4 v) {
+  const auto to_bf16 = [](float f) -> std::uint32_t {
+    const std::uint32_t b = __builtin_bit_cast(std::uint32_t, f);
+    const std::uint32_t round = 0x7FFFU + ((b >> 16) & 1U);
+    return (b + round) >> 16;
+  };
+  const std::uint64_t lo = static_cast<std::uint64_t>(
+      to_bf16(v.x) | (to_bf16(v.y) << 16));
+  const std::uint64_t hi = static_cast<std::uint64_t>(
+      to_bf16(v.z) | (to_bf16(v.w) << 16));
+  __builtin_nontemporal_store(lo | (hi << 32),
+                              reinterpret_cast<std::uint64_t*>(p));
+}
+
 // Same two half2 loads and conversions as WidenF16ToF32Kernel.
 // Keep the conversion adjacent to the existing float epilogue.
 __device__ __forceinline__ float4 ReadHcHalf(HcRow fmt, const std::uint16_t* p) {
@@ -1051,7 +1065,7 @@ __global__ void HcCombineVec4Kernel(
 /// block output never round-trips memory. Threads own hidden lanes (up to
 /// three float4 each) across the four streams.
 template<bool kNormalize, bool kPrior = false, bool kInject = false,
-         bool kBf16Res = false>
+         bool kBf16Res = false, bool kNtRes = false>
 __global__ void HcCombineMoeF16Kernel(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -1161,7 +1175,11 @@ __global__ void HcCombineMoeF16Kernel(
         v[s][c] = float4{r.x + b.x * w[s], r.y + b.y * w[s], r.z + b.z * w[s],
                          r.w + b.w * w[s]};
         if constexpr (kBf16Res) {
-          StoreBf16_4(dst_bf16 + e, v[s][c]);
+          if constexpr (kNtRes) {
+            StoreBf16_4_NT(dst_bf16 + e, v[s][c]);
+          } else {
+            StoreBf16_4(dst_bf16 + e, v[s][c]);
+          }
         } else {
           *reinterpret_cast<float4*>(dst + e) = v[s][c];
         }
@@ -1294,7 +1312,7 @@ __global__ void HcCombineMoeF16Kernel(
   }
 }
 template<bool kNormalize, bool kPrior = false, bool kInject = false,
-         bool kBf16Res = false>
+         bool kBf16Res = false, bool kNtRes = false>
 __global__ void HcCombinePairRowsKernel(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -1406,7 +1424,11 @@ __global__ void HcCombinePairRowsKernel(
         v[s][c] = float4{r.x + b.x * w[s], r.y + b.y * w[s], r.z + b.z * w[s],
                          r.w + b.w * w[s]};
         if constexpr (kBf16Res) {
-          StoreBf16_4(dst_bf16 + e, v[s][c]);
+          if constexpr (kNtRes) {
+            StoreBf16_4_NT(dst_bf16 + e, v[s][c]);
+          } else {
+            StoreBf16_4(dst_bf16 + e, v[s][c]);
+          }
         } else {
           *reinterpret_cast<float4*>(dst + e) = v[s][c];
         }
@@ -2771,8 +2793,12 @@ __launch_bounds__(kGdnPrefillWaves * 32) __global__
 
   // Row rr of this lane within the head.
   const auto row_local = [&](int rr) {
+#if defined(__clang_major__) && __clang_major__ >= 24
     return static_cast<int>(blockIdx.y) * d + wave * kRowsPerWave +
            rr * (32 / kLanesPerRow) + row_group;
+#else
+    return wave * kRowsPerWave + rr * (32 / kLanesPerRow) + row_group;
+#endif
   };
 
   // q and k rows, the head's v rows and the three scales and two gates per
@@ -10852,14 +10878,15 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
                      const float* prior_out, const float* prior_w,
                      float* inject_out, const float* inject_w,
                      const std::int32_t* slot_to_pos, HcRow shared_half,
-                     bool bf16_res, HcRow prior_half) {
+                     bool bf16_res, HcRow prior_half, bool nt_res) {
   if (streams != 4 || hidden % 128 != 0 || hidden > 3 * 4 * kThreads ||
       (inject_w != nullptr && (gamma == nullptr || prior_out == nullptr))) {
     return false;
   }
-  if (bf16_res && inject_w != nullptr && hidden == 2048 && n_tokens >= 2048 &&
+  if (bf16_res && inject_w != nullptr && hidden == 2048 && n_tokens >= 256 &&
       n_tokens <= 4096 && n_tokens % 2 == 0 && pp::Enabled()) {
-    const auto pair = HcCombinePairRowsKernel<true, true, true, true>;
+    const auto pair = nt_res ? HcCombinePairRowsKernel<true, true, true, true, true>
+                             : HcCombinePairRowsKernel<true, true, true, true, false>;
     hipLaunchKernelGGL(pair, dim3(n_tokens / 2), dim3(kThreads, 2), 0, stream,
                        res, expert_out, weights, shared_out, gate, gate_stride,
                        used, inject, inject_parts, gamma, xn, xn_q8, hidden,
@@ -10869,20 +10896,24 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
   }
   const auto combine =
       bf16_res
-          ? (inject_w != nullptr
-                 ? HcCombineMoeF16Kernel<true, true, true, true>
+          ? (nt_res && inject_w != nullptr
+                 ? HcCombineMoeF16Kernel<true, true, true, true, true>
+             : nt_res && prior_out != nullptr && gamma
+                 ? HcCombineMoeF16Kernel<true, true, false, true, true>
+             : inject_w != nullptr
+                 ? HcCombineMoeF16Kernel<true, true, true, true, false>
              : prior_out != nullptr
-                 ? (gamma ? HcCombineMoeF16Kernel<true, true, false, true>
-                          : HcCombineMoeF16Kernel<false, true, false, true>)
-                 : (gamma ? HcCombineMoeF16Kernel<true, false, false, true>
-                          : HcCombineMoeF16Kernel<false, false, false, true>))
+                 ? (gamma ? HcCombineMoeF16Kernel<true, true, false, true, false>
+                          : HcCombineMoeF16Kernel<false, true, false, true, false>)
+                 : (gamma ? HcCombineMoeF16Kernel<true, false, false, true, false>
+                          : HcCombineMoeF16Kernel<false, false, false, true, false>))
           : (inject_w != nullptr
-                 ? HcCombineMoeF16Kernel<true, true, true, false>
+                 ? HcCombineMoeF16Kernel<true, true, true, false, false>
              : prior_out != nullptr
-                 ? (gamma ? HcCombineMoeF16Kernel<true, true, false, false>
-                          : HcCombineMoeF16Kernel<false, true, false, false>)
-                 : (gamma ? HcCombineMoeF16Kernel<true, false, false, false>
-                          : HcCombineMoeF16Kernel<false, false, false, false>));
+                 ? (gamma ? HcCombineMoeF16Kernel<true, true, false, false, false>
+                          : HcCombineMoeF16Kernel<false, true, false, false, false>)
+                 : (gamma ? HcCombineMoeF16Kernel<true, false, false, false, false>
+                          : HcCombineMoeF16Kernel<false, false, false, false, false>));
   hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream, res,
                      expert_out, weights, shared_out, gate, gate_stride, used,
                      inject, inject_parts, gamma, xn, xn_q8, hidden, eps,
@@ -11228,7 +11259,7 @@ bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
         (W8A8BlockedWmmaGEMMKernel<128, 128, 2, 4, 2, true, true>),
         dim3(rank / 128, tiled / 128), dim3(kThreads), 0, stream, w,
         x_tiled, out, tiled, rank, hc_dim);
-  } else if (aligned && ((tiled >= 768 && tiled <= 1536) ||
+  } else if (aligned && ((tiled >= 512 && tiled <= 1536) ||
                          (tiled >= 2816 && tiled <= 3200))) {
     hipLaunchKernelGGL(
         (W8A8BlockedWmmaGEMMKernel<64, 64, 4, 2, 4, true, true>),
@@ -11553,7 +11584,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     float* conv_out = nullptr, AttentionProjectionOutput attention = {},
     PassCheckpoints checkpoint_rows = {}, std::size_t input_stride = 0,
     std::uint32_t first_row_tile = 0, std::uint32_t conv_channels = 0,
-    __half* extra = nullptr) {
+    __half* extra = nullptr, std::uint32_t extra_tok_offset = 0) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(!(kBf16 && kHalfWeights));
@@ -11962,10 +11993,38 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     static_assert(4 * kPlane * sizeof(float) <= sizeof(s_lds));
     float* gates = reinterpret_cast<float*>(s_lds);
     const std::size_t hidden = m / 4;
+    // PR #2035[01]: load each step's four norm rows one step ahead so memory
+    // latency hides behind the previous step's gate transpose and stores.
+    const unsigned token_in_tile = tid / (kHiddenTile / 4);
+    const unsigned h_local = (tid % (kHiddenTile / 4)) * 4;
+    const std::size_t h = r_block / 4 + h_local;
+    const auto step_token = [&](int step) {
+      const int j = step / WN;
+      const int token_group = step % WN;
+      return t_block + (token_group * kWaveTokTiles + j) * 16 + token_in_tile;
+    };
+    const auto load_xn = [&](int step, uint2(&raw)[4]) {
+      const std::size_t token = step_token(step);
+      if (token >= batch)
+        return;
+#pragma unroll
+      for (unsigned stream = 0; stream < 4; ++stream)
+        raw[stream] = *reinterpret_cast<const uint2*>(xn + token * m +
+                                                      stream * hidden + h);
+    };
+    uint2 xn_next[4] = {};
+    load_xn(0, xn_next);
 #pragma unroll
     for (int j = 0; j < kWaveTokTiles; ++j) {
 #pragma unroll
       for (int token_group = 0; token_group < WN; ++token_group) {
+        const int step = j * WN + token_group;
+        uint2 xn_raw[4];
+#pragma unroll
+        for (unsigned stream = 0; stream < 4; ++stream)
+          xn_raw[stream] = xn_next[stream];
+        if (step + 1 < kWaveTokTiles * WN)
+          load_xn(step + 1, xn_next);
         if (wave_tok == token_group) {
 #pragma unroll
           for (int i = 0; i < kWaveRowTiles; ++i) {
@@ -11979,20 +12038,18 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           }
         }
         __syncthreads();
-        // A half-wave writes all 64 hidden values of one token. The stream
-        // planes are padded to avoid the gate transpose's LDS bank conflicts.
-        const unsigned token_in_tile = tid / (kHiddenTile / 4);
-        const unsigned h_local = (tid % (kHiddenTile / 4)) * 4;
-        const std::size_t token =
-            t_block + (token_group * kWaveTokTiles + j) * 16 + token_in_tile;
-        const std::size_t h = r_block / 4 + h_local;
+        const std::size_t token = step_token(step);
         if (token < batch) {
           float4 value{0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
           for (unsigned stream = 0; stream < 4; ++stream) {
             const float* g = gates + stream * kPlane +
                              token_in_tile * kStreamStride + h_local;
-            const float4 v = Load4(xn + token * m + stream * hidden + h);
+            const float2 lo =
+                __half22float2(__builtin_bit_cast(__half2, xn_raw[stream].x));
+            const float2 hi =
+                __half22float2(__builtin_bit_cast(__half2, xn_raw[stream].y));
+            const float4 v{lo.x, lo.y, hi.x, hi.y};
             // Preserve the separate mixer's F32 FMA rounding.
             value.x = __fmaf_rn(v.x, SigmoidF(g[0]), value.x);
             value.y = __fmaf_rn(v.y, SigmoidF(g[1]), value.y);
@@ -12006,7 +12063,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           if (y != nullptr)
             *reinterpret_cast<float4*>(y + token * hidden + h) = value;
           if (extra != nullptr) {
-            auto* row = extra + ((h / 64) * 4096 + token) * 64 + h % 64;
+            auto* row = extra + ((h / 64) * 4096 + (extra_tok_offset + token)) * 64 + h % 64;
             *reinterpret_cast<__half2*>(row) =
                 __floats2half2_rn(value.x, value.y);
             *reinterpret_cast<__half2*>(row + 2) =
@@ -12273,10 +12330,11 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
-                  __half* extra) {
+                  __half* extra, std::uint32_t extra_tok_offset) {
   if (n_tokens < 96 || hidden == 0 || hidden % 64 != 0 || rank == 0 ||
       rank % 32 != 0 || up == nullptr || low_rank == nullptr || xn == nullptr ||
-      (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
+      (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr &&
+       extra == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {
     return false;
   }
@@ -12288,13 +12346,13 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                        dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
                        4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
                        nullptr, AttentionProjectionOutput{}, PassCheckpoints{},
-                       0, 0, 0, extra);
+                       0, 0, 0, extra, extra_tok_offset);
   } else {
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
                        dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
                        4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
                        nullptr, AttentionProjectionOutput{}, PassCheckpoints{},
-                       0, 0, 0, extra);
+                       0, 0, 0, extra, extra_tok_offset);
   }
   if (inject_w != nullptr) {
     const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
@@ -12642,7 +12700,12 @@ void SmallGemmForType(const void* w, const float* x, float* out,
                           reinterpret_cast<std::uintptr_t>(x)) %
                              16 ==
                          0;
-    if (tokens >= 64 && aligned && k % (32 * 4 * 4) == 0 &&
+    static const bool use_small_gemm_rows = [] {
+      const char* v = std::getenv("GUFO_SMALL_GEMM_ROWS");
+      return v != nullptr && v[0] == '1';
+    }();
+    if (use_small_gemm_rows && tokens >= 64 && aligned &&
+        k % (32 * 4 * 4) == 0 &&
         m % (kRowsPerWave * kSmallGemmRows) == 0) {
       const auto groups = tokens / 8;
       hipLaunchKernelGGL((SmallGemmRowsKernel<type, 8, kRowsPerWave>),
@@ -13255,8 +13318,12 @@ __launch_bounds__(8 * 32) __global__ void GdnConvolvedPrefillKernel(
 
   // Row rr of this lane within the head.
   const auto row_local = [&](int rr) {
+#if defined(__clang_major__) && __clang_major__ >= 24
     return static_cast<int>(blockIdx.y) * d + wave * kRowsPerWave +
            rr * (32 / kLanesPerRow) + row_group;
+#else
+    return wave * kRowsPerWave + rr * (32 / kLanesPerRow) + row_group;
+#endif
   };
 
   // q and k rows, the head's v rows and the three scales and two gates per
@@ -13561,8 +13628,12 @@ __launch_bounds__(8 * 32) __global__ void GdnConvolvedCheckpointsKernel(
 
   // Row rr of this lane within the head.
   const auto row_local = [&](int rr) {
+#if defined(__clang_major__) && __clang_major__ >= 24
     return static_cast<int>(blockIdx.y) * d + wave * kRowsPerWave +
            rr * (32 / kLanesPerRow) + row_group;
+#else
+    return wave * kRowsPerWave + rr * (32 / kLanesPerRow) + row_group;
+#endif
   };
 
   // q and k rows, the head's v rows and the three scales and two gates per

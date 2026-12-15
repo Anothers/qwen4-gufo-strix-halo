@@ -270,7 +270,8 @@ bool HcCombineMoeF16(
     const float* prior_out = nullptr, const float* prior_w = nullptr,
     float* inject_out = nullptr, const float* inject_w = nullptr,
     const std::int32_t* slot_to_pos = nullptr, HcRow shared_half = HcRow::F32,
-    bool bf16_res = false, HcRow prior_half = HcRow::F32);
+    bool bf16_res = false, HcRow prior_half = HcRow::F32,
+    bool nt_res = false);
 
 /// x[i] = silu(x[i] * scale), in place over `count` floats.
 void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream);
@@ -358,7 +359,7 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
-                  __half* extra = nullptr);
+                  __half* extra = nullptr, std::uint32_t extra_tok_offset = 0);
 
 /// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.

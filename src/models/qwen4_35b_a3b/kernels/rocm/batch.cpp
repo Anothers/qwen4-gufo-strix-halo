@@ -1085,8 +1085,9 @@ bool Executor::MoeBatch(const DeviceLayer& l, const float* x, float* out,
     }
     if (!DenseBatch(l.shexp_down,base.shexp_up,base.shexp_out,rows,error))
       return false;
-    // COMPARE
-    if (moe_defer_ok_ && rows <= 12 && out == base.block_out &&
+    // Note: rows=9..12 grouped Q4_K path keeps explicit MoeEpilogue;
+    // rows<=8 already uses deferred Moe epilogue via Moe() above.
+    if (moe_defer_ok_ && rows <= kDecodeRows && out == base.block_out &&
         c.num_experts_used <= 16) {
       moe_vec_pending_ = true;
       return true;
@@ -1645,7 +1646,16 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                 l.ssm_in.empty() ? c.SsmValueDim() : l.ssm_in.rows,
                 l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
                 l.ssm_norm.f32(), c.ssm_num_k_heads, c.ssm_num_v_heads,
-                c.rms_eps, stream_, nullptr, nullptr, gdn_batch_fused_state_))
+                c.rms_eps, stream_, nullptr, nullptr,
+                ([] {
+                  static const bool on = [] {
+                    const char* v = std::getenv("GUFO_BATCH_GDN_FUSED");
+                    return v == nullptr || v[0] != '0';
+                  }();
+                  return on;
+                }()
+                     ? gdn_batch_fused_state_
+                     : nullptr)))
           return Fail(error, "batched GatedDeltaNet launch failed");
       }
       UseScratch(base);
@@ -1682,9 +1692,13 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                   loop_ad == nullptr
               ? &layers[il + 1].hc_attn
               : nullptr;
+      static const bool allow_moe_defer = [] {
+        const char* v = std::getenv("GUFO_BATCH_MOE_DEFER");
+        return v == nullptr || v[0] != '0';
+      }();
       const bool fuse_attn =
           next_attn != nullptr && FusedMixer(*next_attn, rows);
-      moe_defer_ok_ = fuse_attn;
+      moe_defer_ok_ = allow_moe_defer && fuse_attn;
       const bool moe_ok = MoeBatch(l, base.mixed, base.block_out, rows, error);
       moe_defer_ok_ = false;
       if (!moe_ok) {
