@@ -7466,6 +7466,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
           (l.router.type == GgmlType::kF16 ||
            CanUseHipBlasLtSmallF32(l.router, rows)) &&
           CanUseHipBlasLtSharedExpert(l, rows);
+      const bool ffn_no_q8 =
+          prefill_phase && defer_residual_ && rows <= options_.max_batch &&
+          WmmaExperts(l, rows) && CanUseHipBlasLtSharedExpert(l, rows);
       const bool no_f32 =
           ffn_half_only ||
           (prefill_phase && defer_residual_ && rows <= options_.max_batch &&
@@ -7481,7 +7484,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         mixed_ok = CombineAndHcMixStripped(s_.res, l.hc_ffn,
                                            InjectWeights(l.hc_ffn), s_.mixed,
                                            s_.inject, rows, error_msg,
-                                           ffn_half_only, no_f32, false);
+                                           ffn_half_only, no_f32, ffn_no_q8);
         mix_next_ = nullptr;
         if (op_prof) op.MarkEnd(OpProfStats::kHcFfn, stream_);
       } else {
@@ -7492,7 +7495,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         if (op_prof) op.MarkStart(stream_);
         mix_next_ = &l.router;
         mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject, rows,
-                         error_msg, ffn_half_only, no_f32);
+                         error_msg, ffn_half_only, no_f32, ffn_no_q8);
         mix_next_ = nullptr;
         if (op_prof) op.MarkEnd(OpProfStats::kHcFfn, stream_);
       }
