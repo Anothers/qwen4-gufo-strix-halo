@@ -1144,6 +1144,10 @@ Executor::~Executor() {
     (void)ngram_->WaitRead();
   }
   (void)hipFree(batch_logits_);
+  (void)hipFree(attn_batch_table_);
+  (void)hipFree(attn_batch_partials_);
+  (void)hipFree(attn_batch_lists_);
+  (void)hipFree(attn_batch_counts_);
   (void)hipFree(hook_park_);
   (void)hipFree(wide_controls_);
   for (float* p : wide_allocations_)
@@ -5109,6 +5113,127 @@ bool Executor::DefaultAttention(
   }
   SigmoidMul(s_.ctx, s_.attn_gate, ctx_count, stream_);
   return !project_output || Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+}
+
+bool Executor::AllocateBatchAttention(std::string* error) const {
+  if (attn_batch_table_ != nullptr)
+    return true;
+  const Config& c = config();
+  const std::size_t table_bytes =
+      kAttentionBatchRows * sizeof(AttentionBatchRow) +
+      std::size_t{c.num_layers} * kAttentionBatchSessions *
+          sizeof(AttentionBatchSession);
+  const std::size_t partial_floats = std::size_t{kAttentionBatchRows} *
+                                     c.num_heads * kAttnSplits *
+                                     (c.head_dim + 2);
+  const std::size_t list_words =
+      std::size_t{kAttentionBatchRows} * (c.indexer_top_k / c.compress_ratio);
+  void* host = nullptr;
+  void* table = nullptr;
+  void* partials = nullptr;
+  void* lists = nullptr;
+  void* counts = nullptr;
+  if (!Check(host_allocations_.Allocate(&host, table_bytes),
+             "batched attention table staging", error) ||
+      !Check(hip::AllocateDevice(&table, table_bytes),
+             "batched attention table", error) ||
+      !Check(hip::AllocateDevice(&partials, partial_floats * sizeof(float)),
+             "batched attention partials", error) ||
+      !Check(hip::AllocateDevice(&lists, list_words * sizeof(std::uint32_t)),
+             "batched attention lists", error) ||
+      !Check(hip::AllocateDevice(&counts,
+                                 kAttentionBatchRows * sizeof(std::uint32_t)),
+             "batched attention counts", error)) {
+    (void)hipFree(table);
+    (void)hipFree(partials);
+    (void)hipFree(lists);
+    (void)hipFree(counts);
+    return false;
+  }
+  attn_batch_host_ = host;
+  attn_batch_partials_ = static_cast<float*>(partials);
+  attn_batch_lists_ = static_cast<std::uint32_t*>(lists);
+  attn_batch_counts_ = static_cast<std::uint32_t*>(counts);
+  attn_batch_table_ = table;
+  return true;
+}
+
+bool Executor::BatchAttentionLayer(const DeviceLayer& l) const {
+  const Config& c = config();
+  const auto whole = [&](const DeviceTensor& w) {
+    return w.format_state == nullptr && w.lora == nullptr &&
+           (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
+            w.type == GgmlType::kBF16) &&
+           reinterpret_cast<std::uintptr_t>(w.data) % 16 == 0 &&
+           w.cols % (32 * 4 * 4) == 0 && w.cols == c.hidden_size;
+  };
+  return !l.linear && !l.attn_qkv.empty() && c.head_dim == 256 &&
+         c.rotary_dim != 0 && c.rotary_dim <= c.head_dim &&
+         c.rotary_dim % 2 == 0 && c.num_kv_heads != 0 &&
+         c.num_heads % c.num_kv_heads == 0 &&
+         (c.num_heads / c.num_kv_heads) % 4 == 0 &&
+         l.attn_qkv.rows >= 2 * (c.num_heads + c.num_kv_heads) * c.head_dim &&
+         c.compress_ratio == 4 && c.indexer_heads == 4 &&
+         c.indexer_head_dim == 128 && whole(l.indexer_k) &&
+         whole(l.indexer_q) && l.indexer_k.rows == c.indexer_head_dim &&
+         l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim;
+}
+
+void Executor::BatchAttention(const DeviceLayer& l, std::uint32_t il,
+                              const Scratch& base, std::uint32_t rows,
+                              std::uint32_t sessions, std::uint32_t pool_grid,
+                              std::uint32_t max_context, bool sparse) const {
+  const Config& c = config();
+  if (++attention_batches_ == 1)
+    std::fprintf(stderr,
+                 "[BATCH_ATTN] active (%u sessions, %u rows, sparse=%d)\n",
+                 sessions, rows, sparse ? 1 : 0);
+  const auto* rows_table =
+      static_cast<const AttentionBatchRow*>(attn_batch_table_);
+  const AttentionBatchTable table{
+      rows_table, reinterpret_cast<const AttentionBatchSession*>(
+                      rows_table + kAttentionBatchRows) +
+                      std::size_t{il} * kAttentionBatchSessions};
+  const std::uint32_t capacity =
+      IndexerCapacity(c, options_.max_batch, max_context);
+  (void)PrepareAttentionBatch(
+      base.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
+      base.q, base.attn_gate, rows, c.num_heads, c.num_kv_heads, c.head_dim,
+      c.rotary_dim, c.rope_theta, c.rms_eps, table, stream_);
+  SmallGemm(l.indexer_k.data, SmallType(l.indexer_k.type), base.mixed, base.ik,
+            rows, l.indexer_k.rows, l.indexer_k.cols, stream_);
+  StoreRowsBatch(base.ik, rows, c.indexer_head_dim, capacity, table, stream_);
+  if (!sparse) {
+    AttentionBatch(base.q, nullptr, mask_words_, base.ctx, attn_batch_partials_,
+                   kAttnSplits, rows, c.num_heads, c.num_kv_heads, c.head_dim,
+                   c.compress_ratio, nullptr, nullptr, 0, c.indexer_top_k,
+                   table, stream_);
+    SigmoidMul(base.ctx, base.attn_gate,
+               std::size_t{rows} * c.AttentionQDim(), stream_);
+    return;
+  }
+  SmallGemm(l.indexer_q.data, SmallType(l.indexer_q.type), base.mixed, base.iq,
+            rows, l.indexer_q.rows, l.indexer_q.cols, stream_);
+  RmsNormRows(base.iq, l.indexer_q_norm.f32(), base.iq, rows * c.indexer_heads,
+              c.indexer_head_dim, 1, c.rms_eps, stream_);
+  RopeBatch(base.iq, rows, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
+            c.rope_theta, table, stream_);
+  PoolIndexerBlocksBatch(l.indexer_k_norm.f32(), sessions, pool_grid,
+                         c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
+                         c.rope_theta, c.rms_eps, capacity, table, stream_);
+  const std::uint32_t blocks =
+      (max_context + c.compress_ratio - 1) / c.compress_ratio;
+  const std::uint32_t max_blocks = (blocks + 31) / 32 * 32;
+  const std::uint32_t budget = c.indexer_top_k / c.compress_ratio;
+  SelectBlocksBatch(base.iq, base.mask, s_.scores, rows, c.indexer_heads,
+                    c.indexer_head_dim, c.compress_ratio, budget, mask_words_,
+                    max_blocks, table, stream_);
+  AttentionBatch(base.q, base.mask, mask_words_, base.ctx, attn_batch_partials_,
+                 kAttnSplits, rows, c.num_heads, c.num_kv_heads, c.head_dim,
+                 c.compress_ratio, attn_batch_lists_, attn_batch_counts_,
+                 budget, c.indexer_top_k, table, stream_);
+  SigmoidMul(base.ctx, base.attn_gate,
+             std::size_t{rows} * c.AttentionQDim(), stream_);
 }
 
 bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,

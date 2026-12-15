@@ -1394,6 +1394,72 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     }
   }
 
+  static const bool batch_attn_env = [] {
+    const char* v = std::getenv("GUFO_BATCH_ATTN");
+    return v == nullptr || v[0] != '0';
+  }();
+  const std::uint32_t attn_context = items[0].session->max_context_;
+  const std::uint32_t attn_max_blocks =
+      c.compress_ratio == 0
+          ? 0
+          : ((attn_context + c.compress_ratio - 1) / c.compress_ratio + 31) /
+                32 * 32;
+  bool batch_attention =
+      batch_attn_env && !wide && items.size() > 1 && lazy_rollback_ &&
+      c.compress_ratio != 0 &&
+      rows <= kAttentionBatchRows &&
+      std::size_t{rows} * attn_max_blocks <= select_score_floats_;
+  std::uint32_t attn_pool_grid = 0;
+  const bool attn_sparse = sparse[0];
+  for (std::size_t i = 0; batch_attention && i < items.size(); ++i) {
+    const auto& session = *items[i].session;
+    batch_attention =
+        sparse[i] == attn_sparse && session.max_context_ == attn_context &&
+        (dynamic_yarn_ ? session.yarn_rope_.enabled == 0 : yarn_.enabled == 0);
+    for (std::uint32_t il = 0; batch_attention && il < c.num_layers; ++il) {
+      if (model_->layers()[il].linear)
+        continue;
+      const auto& attention = session.attention_[il];
+      batch_attention = (attention.rope == nullptr ||
+                         session.vision_input_.layout().images.empty()) &&
+                        attention.index_k != nullptr &&
+                        attention.block_k != nullptr;
+    }
+  }
+  if (batch_attention && !AllocateBatchAttention(error))
+    return false;
+  const std::size_t attn_table_bytes =
+      kAttentionBatchRows * sizeof(AttentionBatchRow) +
+      std::size_t{c.num_layers} * kAttentionBatchSessions *
+          sizeof(AttentionBatchSession);
+  if (batch_attention) {
+    auto* table_rows = static_cast<AttentionBatchRow*>(attn_batch_host_);
+    auto* table_sessions = reinterpret_cast<AttentionBatchSession*>(
+        table_rows + kAttentionBatchRows);
+    for (std::size_t i = 0; i < items.size(); ++i) {
+      auto& session = *items[i].session;
+      const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
+      const auto pool = attn_sparse && complete[i] > session.blocks_
+                            ? complete[i] - session.blocks_
+                            : 0;
+      attn_pool_grid = std::max(attn_pool_grid, pool);
+      for (std::uint32_t t = 0; t < n; ++t)
+        table_rows[offsets[i] + t] = {&session.control_->position, t,
+                                      static_cast<std::uint32_t>(i)};
+      for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+        const auto& attention = session.attention_[il];
+        table_sessions[std::size_t{il} * kAttentionBatchSessions + i] = {
+            attention.k_cache,
+            attention.v_cache,
+            attention.index_k,
+            attention.block_k,
+            &session.control_->position,
+            &session.control_->blocks,
+            n,
+            pool};
+      }
+    }
+  }
   const Scratch base = s_;
   // Every exit restores the ordinary single-session scratch view. Enqueued
   // work is drained before a caller can reuse its pinned staging buffers.
@@ -1415,6 +1481,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         return false;
       }
     }
+    if (batch_attention &&
+        !Check(hipMemcpyAsync(attn_batch_table_, attn_batch_host_,
+                              attn_table_bytes, hipMemcpyHostToDevice, stream_),
+               error))
+      return false;
     if (wide) {
       // Later segments read their own positions; their controls stage in
       // the batch slots a single-session pass leaves unused.
@@ -1532,7 +1603,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         }
       }
       std::uint32_t gdn_active = 0;
-      for (std::size_t i = 0; i < items.size(); ++i) {
+      const bool attn_batched =
+          batch_attention && !l.linear && BatchAttentionLayer(l) &&
+          std::all_of(items.begin(), items.end(), [](const BatchItem& item) {
+            return item.session->CheckCancellation(nullptr);
+          });
+      for (std::size_t i = 0; !attn_batched && i < items.size(); ++i) {
         const auto& item = items[i];
         auto& session = *item.session;
         const auto n = static_cast<std::uint32_t>(item.tokens.size());
@@ -1637,6 +1713,12 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
             return false;
           }
         }
+      }
+      if (attn_batched) {
+        UseYarn(*items.back().session);
+        BatchAttention(l, il, base, rows,
+                       static_cast<std::uint32_t>(items.size()), attn_pool_grid,
+                       attn_context, attn_sparse);
       }
       if (l.linear && batch_gdn && gdn_active != 0) {
         const auto offset = il * kBatchSessions;

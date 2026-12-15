@@ -759,6 +759,66 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                std::uint32_t dense_extent = 0,
                const TreeTopologyWords* tree = nullptr);
 
+struct AttentionBatchRow {
+  const std::uint32_t* start_pos;
+  std::uint32_t local;
+  std::uint32_t session;
+};
+
+struct AttentionBatchSession {
+  __half* k_cache;
+  __half* v_cache;
+  float* ring;
+  __half* blocks;
+  const std::uint32_t* start_pos;
+  const std::uint32_t* first_block;
+  std::uint32_t n_tokens;
+  std::uint32_t pool_blocks;
+};
+
+struct AttentionBatchTable {
+  const AttentionBatchRow* rows;
+  const AttentionBatchSession* sessions;
+};
+
+bool PrepareAttentionBatch(const float* packed, std::uint32_t stride,
+                           const float* q_gamma, const float* k_gamma, float* q,
+                           float* gate, std::uint32_t n_rows,
+                           std::uint32_t heads, std::uint32_t kv_heads,
+                           std::uint32_t d, std::uint32_t rotary_dim,
+                           float theta, float eps, AttentionBatchTable table,
+                           hipStream_t stream);
+
+void StoreRowsBatch(const float* src, std::uint32_t n_rows,
+                    std::uint32_t row_dim, std::uint32_t capacity,
+                    AttentionBatchTable table, hipStream_t stream);
+
+void RopeBatch(float* x, std::uint32_t n_rows, std::uint32_t heads,
+               std::uint32_t d, std::uint32_t rotary_dim, float theta,
+               AttentionBatchTable table, hipStream_t stream);
+
+void PoolIndexerBlocksBatch(const float* gamma, std::uint32_t n_sessions,
+                            std::uint32_t grid_blocks, std::uint32_t ratio,
+                            std::uint32_t dim, std::uint32_t rotary_dim,
+                            float theta, float eps, std::uint32_t capacity,
+                            AttentionBatchTable table, hipStream_t stream);
+
+void SelectBlocksBatch(const float* q, std::uint32_t* mask, float* scores,
+                       std::uint32_t n_rows, std::uint32_t heads,
+                       std::uint32_t dim, std::uint32_t ratio,
+                       std::uint32_t budget, std::uint32_t mask_words,
+                       std::uint32_t max_blocks, AttentionBatchTable table,
+                       hipStream_t stream);
+
+void AttentionBatch(const float* q, const std::uint32_t* mask,
+                    std::uint32_t mask_words, float* out, float* partials,
+                    std::uint32_t splits, std::uint32_t n_rows,
+                    std::uint32_t heads, std::uint32_t kv_heads,
+                    std::uint32_t d, std::uint32_t ratio, std::uint32_t* lists,
+                    std::uint32_t* counts, std::uint32_t list_capacity,
+                    std::uint32_t dense_extent, AttentionBatchTable table,
+                    hipStream_t stream);
+
 /// Maximum visible sparse context for this WMMA geometry, or zero when the
 /// geometry is unsupported. Checkpoint planning uses the same dispatch limit.
 [[nodiscard]] std::uint32_t WmmaCausalAttentionContextLimit(
