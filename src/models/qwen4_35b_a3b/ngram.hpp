@@ -57,6 +57,10 @@ public:
             cache_hits_.load(std::memory_order_relaxed),
             disk_reads_.load(std::memory_order_relaxed)};
   }
+  void RecordVramHits(std::uint64_t n) noexcept {
+    rows_.fetch_add(n, std::memory_order_relaxed);
+    cache_hits_.fetch_add(n, std::memory_order_relaxed);
+  }
 
 private:
   friend class NgramTable;
@@ -124,6 +128,13 @@ public:
   [[nodiscard]] std::uint32_t RowDim() const noexcept { return row_dim_; }
   [[nodiscard]] std::uint64_t Rows() const noexcept { return rows_; }
   [[nodiscard]] std::size_t RowBytes() const noexcept { return row_bytes_; }
+  [[nodiscard]] core::GgmlType Type() const noexcept { return type_; }
+  [[nodiscard]] bool HasCustomDecoder() const noexcept {
+    return static_cast<bool>(decode_);
+  }
+  [[nodiscard]] bool ReadRawRange(std::uint64_t byte_offset, void* dst,
+                                  std::size_t bytes) const;
+  void ReleaseHostResources();
 
 private:
   NgramTable() = default;
@@ -161,6 +172,12 @@ private:
   std::vector<std::uint8_t> cache_rows_;
   std::size_t cache_count_{0};
 
+  const std::uint8_t* mapped_rows_{nullptr};
+  void* mapped_view_{nullptr};
+  std::size_t mapped_view_size_{0};
+#if defined(_WIN32)
+  void* mapped_section_{nullptr};
+#endif
   platform::PlatformFile file_{platform::kInvalidFile};
   bool direct_{false};
   std::uint64_t base_offset_{0};

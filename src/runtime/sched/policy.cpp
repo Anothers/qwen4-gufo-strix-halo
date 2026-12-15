@@ -1,6 +1,8 @@
 #include "src/runtime/sched/policy.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <cmath>
 #include <stdexcept>
 
@@ -121,6 +123,31 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
       std::any_of(queues.prefilling.begin() + 1, queues.prefilling.end(),
                   [&](const auto& peer) { return Short(peer); });
   std::optional<std::size_t> max_tokens;
+  // A peer must not change the numerical shape of another prompt's
+  // prefill. Keep a single pass budget, including at full occupancy.
+  // When only prefills are waiting, take a short peer first instead of
+  // fragmenting a long prompt. The active-decoder path still yields by layer.
+  static const bool stable = [] {
+    const auto* v = std::getenv("GUFO_STABLE_PREFILL");
+    return v && std::string_view(v) == "1";
+  }();
+  if (stable && options_.incremental_prefill && options_.in_pass_checkpoint) {
+    std::size_t index = 0;
+    // Only reorder fresh arrivals. Existing work, including a request
+    // resuming from a snapshot, keeps its position in the service queue.
+    if (peer_waiting && !Short(queues.prefilling.front()) &&
+        std::ranges::all_of(queues.prefilling, [](const auto& p) {
+          return p.position == 0;
+        })) {
+      const auto short_peer = std::ranges::find_if(
+          queues.prefilling, [&](const auto& p) { return Short(p); });
+      if (short_peer != queues.prefilling.end())
+        index = static_cast<std::size_t>(short_peer - queues.prefilling.begin());
+    }
+    return PrefillWork{.request = index,
+                       .peer_waiting = peer_waiting,
+                       .max_tokens = options_.profile.pass_tokens};
+  }
   if (options_.incremental_prefill && peer_waiting)
     max_tokens = options_.unit_tokens;
   else if (options_.incremental_prefill && queues.admission_open)

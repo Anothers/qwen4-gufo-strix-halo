@@ -56,6 +56,12 @@ int q4n_mmq_q4_K_sketch_vec_preq(const void* codes, const void* scales,
                                  uint32_t* counters, int M, int K, float margin,
                                  hipStream_t stream);
 
+int q4n_mmq_q4_K_sketch_batch_preq(const void* codes, const void* scales,
+                                   const float* row_scales, const void* W,
+                                   const void* X_q8, float* out,
+                                   uint32_t* counters, int M, int N, int K,
+                                   float margin, hipStream_t stream);
+
 // Q4_K/Q5_K/Q8_0 gate/up for 1–8 tokens, with the SwiGLU result in out.
 // Q4_K also accepts up to 64 independent rows, grouped by expert.
 int q4n_mmq_moe_gated_vec(int weight_type, const void* gate, const void* up,
@@ -98,6 +104,11 @@ int q4n_mmq_q4_K_moe_raw(
     hipStream_t stream);
 
 int q4n_mmq_q5_1_moe_raw(
+    const void * W, const float * X_f32, const int32_t * ids, float * out,
+    int M, int K, int n_tokens, int n_experts, int n_expert_used,
+    hipStream_t stream);
+
+int q4n_mmq_q6_K_moe_raw(
     const void * W, const float * X_f32, const int32_t * ids, float * out,
     int M, int K, int n_tokens, int n_experts, int n_expert_used,
     hipStream_t stream);

@@ -985,10 +985,12 @@ bool StreamedStore::Restore(
       throw std::runtime_error("checkpoint position validation failed");
     return true;
   } catch (...) {
+    std::string orig = "non-std";
+    try { throw; } catch (const std::exception& e) { orig = e.what(); } catch (...) {}
     // Every completion was settled before unwinding. A failed BeginRestore may
     // also have disabled execution, so invalidate even when began is false.
     if (!adapter.Invalidate(slot))
-      throw std::runtime_error("cannot invalidate failed disk restore");
+      throw std::runtime_error("cannot invalidate failed disk restore (orig: " + orig + ")");
     if (failed && dependency_failed)
       dependency_failed(failed->first, failed->second);
     if (!stop.stop_requested() && fallback)

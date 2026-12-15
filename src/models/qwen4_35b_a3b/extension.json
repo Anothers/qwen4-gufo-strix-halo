@@ -21,13 +21,15 @@
         "qwen4-35b-a3b-q4"
       ],
       "speculative": [
-        "mtp"
+        "mtp",
+        "dflash2"
       ],
       "target": "gufo_qwen4_35b_a3b_hip",
       "entry": "qwen4_35b_a3b_provider_register",
       "serving": {
         "draft_options": {
-          "mtp": "--mtp-model"
+          "mtp": "--mtp-model",
+          "dflash2": "--dflash-model"
         }
       }
     }
@@ -92,6 +94,19 @@
         "qwen4-35b-a3b-q4"
       ],
       "help": "MTP draft model path for speculative decoding"
+    },
+    {
+      "name": "--dflash-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "qwen4-35b-a3b-q4"
+      ],
+      "help": "DFlash2 draft model path for speculative decoding"
     }
   ],
   "targets": {

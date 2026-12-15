@@ -1,6 +1,39 @@
 #include "src/models/qwen4_35b_a3b/engine.hpp"
+#include <chrono>
+#include <cstdio>
+namespace {
+inline bool EngProfOn() noexcept {
+  static const bool on = [] {
+    const char* e = std::getenv("GUFO_PHASE_PROFILE");
+    return e != nullptr && e[0] == '1';
+  }();
+  return on;
+}
+struct EngProfStats {
+  std::uint64_t rounds{0};
+  double propose_us{0}, forward_us{0}, finish_us{0};
+  void Add(double p, double f, double fin) {
+    rounds += 1;
+    propose_us += p; forward_us += f; finish_us += fin;
+    if (rounds % 100 == 0) {
+      std::fprintf(stderr,
+          "[PHASE_ENG] rounds=%llu | propose=%.2fms forward=%.2fms finish+rb=%.2fms | sum=%.2fms\n",
+          (unsigned long long)rounds,
+          propose_us / rounds / 1000.0,
+          forward_us / rounds / 1000.0,
+          finish_us / rounds / 1000.0,
+          (propose_us + forward_us + finish_us) / rounds / 1000.0);
+      std::fflush(stderr);
+    }
+  }
+};
+inline EngProfStats& GetEngProf() { static EngProfStats s; return s; }
+thread_local double g_last_propose_us = 0.0;
+}  // namespace
 
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -41,7 +74,7 @@ namespace {
 // layer group of a wider pass (1.4 s instead of 0.6 s between tokens). With
 // the tail rows, the widest pass plus the indexer's top-k rows fills a
 // 16,384-row ring.
-constexpr std::uint32_t kWidePrefillChunkTokens = 14208;
+constexpr std::uint32_t kWidePrefillChunkTokens = 16384;
 // A prompt ending this close past a chunk finishes in that chunk: a separate
 // tail pass costs about as much as this many more chunk rows.
 constexpr std::uint32_t kPrefillTailTokens = 128;
@@ -128,17 +161,64 @@ std::shared_ptr<Model> Model::Load(
     AssignError(error_msg, "draft token limit must be positive");
     return nullptr;
   }
-  if (!options.mtp_model_path.empty() && !options.dflash_model_path.empty()) {
+  auto resolve_dmtp_mtp = [&](const std::string& dflash_path,
+                              const std::string& trunk_path,
+                              bool* is_dmtp_out) -> std::string {
+    *is_dmtp_out = false;
+    if (dflash_path.empty()) return {};
+    std::string rerr;
+    auto rd = core::GgufReader::OpenFile(dflash_path, &rerr);
+    if (!rd) return {};
+    if (const auto* mv = rd->FindMetadata("dflash.dmtp")) {
+      if (const auto* bv = std::get_if<bool>(&mv->value); bv && *bv) {
+        *is_dmtp_out = true;
+      }
+    }
+    if (!*is_dmtp_out) return {};
+    if (!options.mtp_model_path.empty()) return options.mtp_model_path;
+    if (const char* env = std::getenv("GUFO_DMTP_MTP_MODEL");
+        env != nullptr && *env != '\0') {
+      return std::string(env);
+    }
+    namespace fs = std::filesystem;
+    const std::array<fs::path, 2> candidates = {
+        fs::path(dflash_path).parent_path() / "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        fs::path(trunk_path).parent_path() / "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+    };
+    for (const auto& c : candidates) {
+      if (fs::exists(c)) return c.string();
+    }
+    return {};
+  };
+  bool is_dmtp_draft = false;
+  const std::string resolved_mtp_path =
+      resolve_dmtp_mtp(options.dflash_model_path, model_path, &is_dmtp_draft);
+  ModelOptions eff_options = options;
+  if (const char* env = std::getenv("GUFO_MAX_DRAFT_TOKENS"); env != nullptr && *env != '\0') {
+    const int v = std::atoi(env);
+    if (v >= 1 && v <= static_cast<int>(kMaxMtpDraftTokens)) {
+      eff_options.max_draft_tokens = static_cast<std::uint32_t>(v);
+    }
+  }
+  if (is_dmtp_draft) {
+    if (resolved_mtp_path.empty()) {
+      AssignError(error_msg,
+                  "DMTP draft requires native MTP GGUF (set GUFO_DMTP_MTP_MODEL "
+                  "or place mtp-Qwen4-35B-A3B-Q8_0.gguf alongside the draft model)");
+      return nullptr;
+    }
+    eff_options.mtp_model_path = resolved_mtp_path;
+  } else if (!options.mtp_model_path.empty() && !options.dflash_model_path.empty()) {
     AssignError(error_msg, "MTP and DFlash2 drafters are exclusive");
     return nullptr;
   }
-  if ((!options.mtp_model_path.empty() || !options.dflash_model_path.empty()) &&
-      options.max_draft_tokens > kMaxMtpDraftTokens) {
+  if ((!eff_options.mtp_model_path.empty() || !eff_options.dflash_model_path.empty()) &&
+      eff_options.max_draft_tokens > kMaxMtpDraftTokens) {
     AssignError(error_msg,
                 "Flash-Next MTP supports at most seven draft tokens");
     return nullptr;
   }
-  m->options_ = options;
+  m->options_ = eff_options;
   m->source_ =
       weights ? std::move(weights) : ext::qwen::qwen4::CreateGgufWeightSource();
   m->stages_ =
@@ -148,7 +228,7 @@ std::shared_ptr<Model> Model::Load(
     AssignError(error_msg, "weight source prefill chunk must be positive");
     return nullptr;
   }
-  if (!m->source_->Open(model_path, options.mtp_model_path, error_msg)) {
+  if (!m->source_->Open(model_path, eff_options.mtp_model_path, error_msg)) {
     return nullptr;
   }
   m->weights_ = std::make_unique<ModelWeights>();
@@ -187,7 +267,7 @@ std::shared_ptr<Model> Model::Load(
       return nullptr;
     }
   }
-  if (!options.mtp_model_path.empty()) {
+  if (!eff_options.mtp_model_path.empty()) {
     m->mtp_weights_ = std::make_unique<MtpWeights>();
     if (!m->source_->BindMtp(c, m->mtp_weights_.get(), error_msg)) {
       return nullptr;
@@ -197,6 +277,75 @@ std::shared_ptr<Model> Model::Load(
                                          *m->source_, error_msg);
   if (!m->device_) {
     return nullptr;
+  }
+  {
+    std::string lora_path = options.lora_path;
+    if (const char* env_lp = std::getenv("GUFO_QWEN4_LORA");
+        lora_path.empty() && env_lp != nullptr && *env_lp != '\0') {
+      lora_path = env_lp;
+    }
+    float lora_scale = options.lora_scale;
+    if (const char* env_ls = std::getenv("GUFO_QWEN4_LORA_SCALE");
+        env_ls != nullptr && *env_ls != '\0') {
+      lora_scale = std::strtof(env_ls, nullptr);
+    }
+    if (!lora_path.empty() && lora_scale != 0.0f) {
+      if (!m->device_->AttachLoraAdapter(lora_path, lora_scale, error_msg)) {
+        return nullptr;
+      }
+    }
+  }
+  {
+    std::string loop_path = options.loop_adapter_path;
+    if (const char* env_p = std::getenv("GUFO_QWEN4_LOOP_ADAPTER");
+        loop_path.empty() && env_p != nullptr && *env_p != '\0') {
+      loop_path = env_p;
+    }
+    std::uint32_t loop_depth = options.loop_depth;
+    if (const char* env_d = std::getenv("GUFO_QWEN4_LOOP_DEPTH");
+        loop_depth == 0 && env_d != nullptr && *env_d != '\0') {
+      loop_depth = static_cast<std::uint32_t>(std::atoi(env_d));
+    }
+    if (!loop_path.empty() && loop_depth == 0) {
+      loop_depth = 3;
+    }
+    float cd_omega = options.loop_cd_omega;
+    if (const char* env_o = std::getenv("GUFO_QWEN4_LOOP_CD_OMEGA");
+        env_o != nullptr && *env_o != '\0') {
+      cd_omega = std::strtof(env_o, nullptr);
+    }
+    float cd_outlier = options.loop_cd_outlier_thresh;
+    if (const char* env_th = std::getenv("GUFO_QWEN4_LOOP_CD_OUTLIER");
+        env_th != nullptr && *env_th != '\0') {
+      cd_outlier = std::strtof(env_th, nullptr);
+    }
+    int el_mode = options.echolock_mode;
+    if (const char* env_el = std::getenv("GUFO_QWEN4_ECHOLOCK");
+        env_el != nullptr && *env_el != '\0') {
+      el_mode = std::atoi(env_el);
+    }
+    float el_sr = options.echolock_tau_sr;
+    if (const char* env_sr = std::getenv("GUFO_QWEN4_ECHOLOCK_TAU_SR");
+        env_sr != nullptr && *env_sr != '\0') {
+      el_sr = std::strtof(env_sr, nullptr);
+    }
+    float el_cos = options.echolock_tau_cos;
+    if (const char* env_cs = std::getenv("GUFO_QWEN4_ECHOLOCK_TAU_COS");
+        env_cs != nullptr && *env_cs != '\0') {
+      el_cos = std::strtof(env_cs, nullptr);
+    }
+    int el_burst = options.echolock_burst_lock;
+    if (const char* env_b = std::getenv("GUFO_QWEN4_ECHOLOCK_BURST");
+        env_b != nullptr && *env_b != '\0') {
+      el_burst = std::atoi(env_b);
+    }
+    if (!loop_path.empty() && loop_depth >= 2) {
+      if (!m->device_->AttachLoopAdapter(loop_path, loop_depth, cd_omega,
+                                         cd_outlier, el_mode, el_sr, el_cos,
+                                         el_burst, error_msg)) {
+        return nullptr;
+      }
+    }
   }
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
     // Draft tables copy head rows, which only a GGUF matrix addresses.
@@ -216,18 +365,22 @@ std::shared_ptr<Model> Model::Load(
         specials.push_back(static_cast<std::int32_t>(id));
     // A vocabulary with more special tokens than table rows drafts over the
     // full head.
-    if (specials.size() < speculative::kDraftVocabExtraRows &&
-        !m->mtp_weights_) {
-      // DFlash2 (Dflash2::Target::prefix): the drafter keeps the tables.
-      m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
-      m->d2_specials_ = std::move(specials);
-      m->d2_subset_ = true;
-    } else if (specials.size() < speculative::kDraftVocabExtraRows) {
-      m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
-      if (!m->device_->SetDraftVocab(m->draft_prefix_, std::move(specials),
-                                     error_msg))
-        return nullptr;
-      m->draft_subset_ = true;
+    const char* d2_subset_env = std::getenv("GUFO_QWEN4_D2_SUBSET");
+    const bool use_d2_subset =
+        d2_subset_env == nullptr || std::string_view(d2_subset_env) != "0";
+    if (specials.size() < speculative::kDraftVocabExtraRows) {
+      if (!eff_options.dflash_model_path.empty() && use_d2_subset) {
+        m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
+        m->d2_specials_ = specials;
+        m->d2_subset_ = true;
+      }
+      if (m->mtp_weights_) {
+        m->draft_specials_ = static_cast<std::uint32_t>(specials.size());
+        if (!m->device_->SetDraftVocab(m->draft_prefix_, std::move(specials),
+                                       error_msg))
+          return nullptr;
+        m->draft_subset_ = true;
+      }
     }
   }
   if (!options.dflash_model_path.empty()) {
@@ -235,7 +388,7 @@ std::shared_ptr<Model> Model::Load(
     const auto& head = m->device_->output();
     if (embd.type != core::GgmlType::kQ8_0 ||
         head.type != core::GgmlType::kQ8_0 || head.format_state != nullptr ||
-        embd.cols != 2560 || head.cols != 2560) {
+        embd.cols != 2048 || head.cols != 2048) {
       AssignError(error_msg,
                   "DFlash2 needs the Q8_0 token embedding and output head");
       return nullptr;
@@ -262,8 +415,11 @@ std::shared_ptr<Model> Model::Load(
   exec.max_speculative = exec.max_logit_rows;
   exec.max_context = options.max_context;
   exec.stages = m->stages_.get();
-  if (m->dflash_)
-    exec.dflash2_layers = Dflash2::TargetLayers();
+  if (m->dflash_) {
+    exec.dflash2_layers =
+        m->dflash_->CaptureLayers(m->device_->config().num_layers);
+    exec.dflash2_post_next_hc_mix = m->dflash_->PostNextHcMix();
+  }
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
   if (!m->executor_) {
@@ -406,12 +562,43 @@ std::string Model::ArtifactIdentity() const {
   return source_->Identity();
 }
 
+double Model::DflashTargetScale(bool echolock_halted) const noexcept {
+  const auto* ad = device_ ? device_->loop_adapter() : nullptr;
+  if (ad == nullptr) return 1.0;
+  if (ad->num_passes == 2 || echolock_halted) return 1.36;
+  return 1.78;
+}
+
+std::string Model::LoopAdapterIdentityTag() const {
+  const auto* ad = device_ ? device_->loop_adapter() : nullptr;
+  const auto* la = device_ ? device_->lora_adapter() : nullptr;
+  if (ad == nullptr && la == nullptr) return "none";
+  std::string tag;
+  if (ad != nullptr) {
+    char buf[224];
+    std::snprintf(buf, sizeof(buf),
+                  "gufo-lq4:%s:T=%u:cd=%.4f:th=%.2f:el=%d:%.2f:%.2f",
+                  ad->sha256_hex.c_str(), ad->num_passes, ad->loop_cd_omega,
+                  ad->loop_cd_outlier_thresh, ad->echolock_mode,
+                  ad->echolock_tau_sr, ad->echolock_tau_cos);
+    tag = buf;
+  }
+  if (la != nullptr) {
+    char lbuf[96];
+    std::snprintf(lbuf, sizeof(lbuf), "gufo-lora:%s:s=%.4f",
+                  la->sha256_hex.c_str(), la->user_scale);
+    if (!tag.empty()) tag += "+";
+    tag += lbuf;
+  }
+  return tag;
+}
+
 std::string Model::DraftIdentity() const {
   return source_->DraftIdentity();
 }
 
 const Config& Model::config() const noexcept {
-  return weights_->config;
+  return device_ ? device_->config() : weights_->config;
 }
 
 std::size_t Model::ResidentBytes() const noexcept {
@@ -420,9 +607,10 @@ std::size_t Model::ResidentBytes() const noexcept {
 
 std::size_t Model::SessionBytes(core::SessionMode mode,
                                 std::uint32_t context) const {
+  const std::size_t vision_rows = std::min<std::uint32_t>(context, 16384U);
   const std::size_t vision =
-      vision_ ? std::size_t{context} * (config().hidden_size * sizeof(float) +
-                                        3 * sizeof(std::int32_t)) +
+      vision_ ? vision_rows * (config().hidden_size * sizeof(float) +
+                               3 * sizeof(std::int32_t)) +
                     64
               : 0;
   return executor_->SessionBytes(mode, context,
@@ -431,7 +619,7 @@ std::size_t Model::SessionBytes(core::SessionMode mode,
                                      : 0) +
          vision +
          (mode == core::SessionMode::kSpeculative && dflash_
-              ? Dflash2::StateBytes()
+              ? dflash_->SessionStateBytes()
               : 0);
 }
 
@@ -522,6 +710,9 @@ void Session::ResetDraftPolicy() {
   // Sampled widths learn within the request only: a seeded request replays
   // the same widths, and so the same text, whatever ran before it.
   d2_cal_sampled_ = Dflash2Calibration{true};
+  d2_cal_sib_ = Dflash2Calibration{std::array<double, Dflash2Calibration::kBins>{
+      0.16, 0.19, 0.23, 0.27, 0.31, 0.35, 0.39,
+      0.43, 0.47, 0.51, 0.55, 0.59, 0.63, 0.68}};
 }
 
 std::uint32_t Session::Position() const noexcept {
@@ -543,6 +734,7 @@ void Session::ResetImpl(bool reuse_mtp) {
   tokens_.clear();
   ForgetDraftVocab();
   lookup_.Clear();
+  cached_frontier_.Clear();
   hidden_base_ = 0;
   draft_length_.Reset();
   d2_.first = d2_.valid = d2_.pending = 0;
@@ -601,6 +793,17 @@ std::uint64_t Session::PrefillCheckpointBytes(std::uint32_t position) const {
          model_->executor_->PrefillCheckpointBytes(*session_, position);
 }
 
+void Session::EnsureHostLogits() const noexcept {
+  if (!cached_frontier_.logits_deferred) return;
+  if (model_ && model_->executor_ &&
+      model_->executor_->logits_gen() == cached_frontier_.logits_gen) {
+    std::string err;
+    (void)model_->executor_->ReadVerificationRows(
+        cached_frontier_.gpu_row, logits_, &err);
+  }
+  cached_frontier_.logits_deferred = false;
+}
+
 std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
     std::string* error_msg, SnapshotMode mode) const {
   if (!valid_ || tokens_.empty() || tokens_.size() != session_->position() ||
@@ -610,6 +813,7 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
   }
   if (!session_->CheckCancellation(error_msg))
     return nullptr;
+  EnsureHostLogits();
   return SaveSnapshotImpl(*session_, tokens_, logits_, KeptHiddenRows(),
                           error_msg, mode);
 }
@@ -769,6 +973,7 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
   logits_ = std::move(logits);
+  cached_frontier_.Clear();
   hidden_base_ = info.position - info.hidden_rows;
   // (session snapshots carry no drafter context: it restarts at the end)
   d2_.first = d2_.valid = info.position;
@@ -997,6 +1202,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
         rest.size()));
     if (D2Enabled())
       exec.ClearDflashFeatures(prefill);
+    cached_frontier_.Clear();
     if (!exec.Forward(*session_, chunk_rows, 1, logits_.data(), mode, error_msg,
                       views, next)) {
       return false;
@@ -1018,6 +1224,32 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
         tokens_.size() + n -
         std::min<std::size_t>(kept, exec.max_speculative()));
     tokens_.insert(tokens_.end(), chunk_rows.begin(), chunk_rows.end());
+    if (const char* full_dir = std::getenv("GUFO_DUMP_DFLASH_FULL");
+        full_dir != nullptr && *full_dir != '\0' && prefill &&
+        !dump_d2_feats_.empty() && tokens_.size() == n &&
+        exec.dump_head_hid().size() == static_cast<std::size_t>(n) * 2048u) {
+      static std::atomic<std::uint64_t> full_seq{0};
+      const std::uint64_t idx = full_seq.fetch_add(1);
+      std::filesystem::create_directories(full_dir);
+      char path_buf[512];
+      std::snprintf(path_buf, sizeof(path_buf), "%s/sample_%05llu.bin",
+                    full_dir, static_cast<unsigned long long>(idx));
+      if (FILE* fp = std::fopen(path_buf, "wb")) {
+        const std::uint32_t magic = 0x394B4644u;
+        const std::uint32_t nn = static_cast<std::uint32_t>(n);
+        const std::uint32_t hidden = 2048u;
+        (void)std::fwrite(&magic, sizeof(std::uint32_t), 1, fp);
+        (void)std::fwrite(&nn, sizeof(std::uint32_t), 1, fp);
+        (void)std::fwrite(&hidden, sizeof(std::uint32_t), 1, fp);
+        (void)std::fwrite(tokens_.data(), sizeof(std::int32_t), nn, fp);
+        (void)std::fwrite(dump_d2_feats_.data(), sizeof(_Float16),
+                          dump_d2_feats_.size(), fp);
+        (void)std::fwrite(exec.dump_head_hid().data(), sizeof(_Float16),
+                          exec.dump_head_hid().size(), fp);
+        std::fclose(fp);
+      }
+      dump_d2_feats_.clear();
+    }
     for (auto i = next_boundary; i < last_boundary; ++i) {
       const auto* capture = live ? nullptr : captures[i - next_boundary].get();
       const auto started = std::chrono::steady_clock::now();
@@ -1142,6 +1374,9 @@ bool Session::SyncImpl(
   copy_streak_ = 0;
   copy_trust_ = 1.0F;
   d2_cal_sampled_ = Dflash2Calibration{true};
+  d2_cal_sib_ = Dflash2Calibration{std::array<double, Dflash2Calibration::kBins>{
+      0.16, 0.19, 0.23, 0.27, 0.31, 0.35, 0.39,
+      0.43, 0.47, 0.51, 0.55, 0.59, 0.63, 0.68}};
   if (!valid_)
     Reset();
   // Recurrent state cannot be rewound, so any divergence restarts the
@@ -1218,18 +1453,36 @@ struct Session::PendingDecode {
   /// DFlash2 proposes this cycle's drafts (D2Append); their positions'
   /// top-candidate probabilities feed the acceptance calibration.
   bool d2{false};
+  bool dmtp{false};
   std::uint32_t d2_drafts{0};
   std::array<float, Dflash2::kMaxDraft> d2_top{};
+  bool is_tree{false};
+  std::array<std::uint8_t, 8> tree_parents{};
+  std::array<std::uint8_t, 8> tree_depths{};
+  std::array<float, 8> tree_cond_p{};
   /// The session's first row in a batched pass (DecodeBatchImpl).
   std::uint32_t batch_offset{0};
+  rocm::Executor::InGraphVerify in_graph_verify{
+      rocm::Executor::InGraphVerify::kNone};
 };
 
 bool Session::GateStops(const PendingDecode& pending) {
   if (!pending.gated)
     return false;
+  static const float sampled_gate = [] {
+    if (const char* e = std::getenv("GUFO_SAMPLED_GATE"); e != nullptr && *e != '\0')
+      return std::strtof(e, nullptr);
+    return kMtpSampledGateProbability;
+  }();
+  static const float greedy_gate_override = [] {
+    if (const char* e = std::getenv("GUFO_GREEDY_GATE"); e != nullptr && *e != '\0')
+      return std::strtof(e, nullptr);
+    return -1.0F;
+  }();
+  const float g = greedy_gate_override >= 0.0F ? greedy_gate_override : pending.gate;
   return pending.sampled
-             ? pending.proposals.back().probability < kMtpSampledGateProbability
-             : pending.draft_confidence < pending.gate;
+             ? pending.proposals.back().probability < sampled_gate
+             : pending.draft_confidence < g;
 }
 
 void Session::AppendDraft(PendingDecode& pending) {
@@ -1252,7 +1505,7 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   if (stop_at_eos && model_->IsStopToken(pending.chain.back())) {
     return false;
   }
-  const auto match =
+  auto match =
       lookup_.Find(tokens_, pending.chain,
                    pending.sampled || long_match
                        ? speculative::PromptLookup<>::kSampledMinMatch
@@ -1260,6 +1513,22 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
                    require_resume);
   if (match.length == 0) {
     return false;
+  }
+  // The newest suffix can run out of committed continuation immediately.
+  // When another identical occurrence supplies a longer verified span, use
+  // that one instead. Only the proposal changes; verification is unchanged.
+  if (pending.gpu_greedy && !pending.sampled && !pending.d2 && !pending.dmtp &&
+      match.length >= speculative::PromptLookup<>::kMinMatch &&
+      cap > pending.chain.size() + 1) {
+    const auto budget = std::min<std::size_t>(cap - pending.chain.size(), 15);
+    const auto end = lookup_.IndexedTokens();
+    if (match.start < end && end - match.start < budget) {
+      const auto older = lookup_.Find(
+          tokens_, pending.chain, match.length, [=](std::size_t source) {
+            return source < end && end-source >= budget;
+          }, false);
+      if (older.length >= match.length) match = older;
+    }
   }
   const std::size_t available = std::min(cap - pending.chain.size(),
                                          lookup_.IndexedTokens() - match.start);
@@ -1316,11 +1585,51 @@ void Session::D2Commit(bool prompt, std::size_t pos0, std::uint32_t keep,
                 end > Dflash2::kWindow
                     ? end - static_cast<std::uint32_t>(Dflash2::kWindow)
                     : 0U});
-  model_->dflash_->Inject(
-      exec.stream(), d2_,
+  const _Float16* feat_ptr =
       f.data + static_cast<std::size_t>(range->row + (lo - range->first)) *
-                   Dflash2::kFeatureValues,
-      pos0 + (lo - offset), static_cast<int>(end - lo));
+                   Dflash2::kFeatureValues;
+  const std::size_t tok_pos = pos0 + (lo - offset);
+  const std::uint32_t nrows = end - lo;
+  if (const char* dump_dir = std::getenv("GUFO_DUMP_DFLASH_DATA");
+      dump_dir != nullptr && *dump_dir != '\0' && prompt && nrows >= 16) {
+    (void)hipStreamSynchronize(exec.stream());
+    std::vector<_Float16> h_feats(static_cast<std::size_t>(nrows) *
+                                  Dflash2::kFeatureValues);
+    if (hipMemcpy(h_feats.data(), feat_ptr,
+                  h_feats.size() * sizeof(_Float16),
+                  hipMemcpyDeviceToHost) == hipSuccess) {
+      static std::atomic<std::uint64_t> dump_seq{0};
+      const std::uint64_t idx = dump_seq.fetch_add(1);
+      std::filesystem::create_directories(dump_dir);
+      char path_buf[512];
+      std::snprintf(path_buf, sizeof(path_buf), "%s/sample_%05llu.bin",
+                    dump_dir, static_cast<unsigned long long>(idx));
+      if (FILE* fp = std::fopen(path_buf, "wb")) {
+        const std::uint32_t magic = 0x33544644u;
+        const std::uint32_t hidden = 2048u;
+        (void)std::fwrite(&magic, sizeof(std::uint32_t), 1, fp);
+        (void)std::fwrite(&nrows, sizeof(std::uint32_t), 1, fp);
+        (void)std::fwrite(&hidden, sizeof(std::uint32_t), 1, fp);
+        (void)std::fwrite(h_feats.data(), sizeof(_Float16),
+                          h_feats.size(), fp);
+        std::fclose(fp);
+      }
+    }
+  }
+  if (const char* full_dir = std::getenv("GUFO_DUMP_DFLASH_FULL");
+      full_dir != nullptr && *full_dir != '\0' && prompt &&
+      pos0 == 0 && lo == 0 && nrows >= 16) {
+    (void)hipStreamSynchronize(exec.stream());
+    dump_d2_feats_.resize(static_cast<std::size_t>(nrows) *
+                          Dflash2::kFeatureValues);
+    if (hipMemcpy(dump_d2_feats_.data(), feat_ptr,
+                  dump_d2_feats_.size() * sizeof(_Float16),
+                  hipMemcpyDeviceToHost) != hipSuccess) {
+      dump_d2_feats_.clear();
+    }
+  }
+  model_->dflash_->Inject(exec.stream(), d2_, feat_ptr, tok_pos,
+                          static_cast<int>(nrows));
 }
 
 void Session::D2CheckpointWindow(rocm::PrefillCheckpoint& checkpoint,
@@ -1376,15 +1685,33 @@ bool Session::D2DraftSubset(std::int32_t anchor) {
   if (!model_->dflash_->HasSubset())
     return false;
   const hipStream_t s = model_->executor_->stream();
+  const auto common = [&](std::int32_t token) {
+    return model_->InDraftSubset(token);
+  };
+  if (MtpEnabled()) {
+    // SyncDraftVocab owns draft_vocab_ updates when native MTP is active;
+    // mirror its rare table into d2_.table incrementally.
+    const std::size_t nspec = model_->d2_specials_.size();
+    const auto& rare = draft_vocab_.rare();
+    const std::size_t want = nspec + rare.size();
+    if (d2_.table_count == 0 || d2_.table_count > want) {
+      Dflash2::SetTable(s, d2_, 0, model_->d2_specials_);
+      if (!rare.empty())
+        Dflash2::SetTable(s, d2_, nspec, rare);
+    } else if (d2_.table_count < want) {
+      const std::size_t have_rare = d2_.table_count - nspec;
+      Dflash2::SetTable(
+          s, d2_, d2_.table_count,
+          std::span<const std::int32_t>(rare).subspan(have_rare));
+    }
+    return draft_vocab_.Fits(anchor, common);
+  }
   if (draft_vocab_stale_ || draft_vocab_.scanned() == 0 ||
       draft_vocab_.scanned() > tokens_.size()) {
     draft_vocab_.Reset();
     draft_vocab_stale_ = false;
     Dflash2::SetTable(s, d2_, 0, model_->d2_specials_);
   }
-  const auto common = [&](std::int32_t token) {
-    return model_->InDraftSubset(token);
-  };
   draft_added_.clear();
   draft_vocab_.CatchUp(tokens_, common, &draft_added_);
   Dflash2::SetTable(s, d2_, d2_.table_count, draft_added_);
@@ -1399,6 +1726,16 @@ Dflash2::Request Session::D2Request(const PendingDecode& pending,
   rq.anchor = anchor;
   rq.subset = D2DraftSubset(anchor);
   rq.constrained = sampler.HasConstraint() || sampler.ForcedToken();
+  static const bool allow_ubtree = [] {
+    const char* e = std::getenv("GUFO_QWEN4_UBTREE");
+    return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+  }();
+  static const bool allow_ubtree_sampled = [] {
+    const char* e = std::getenv("GUFO_QWEN4_UBTREE_SAMPLED");
+    return e == nullptr || *e == '\0' || std::atoi(e) != 0;
+  }();
+  rq.enable_ubtree = allow_ubtree && !rq.constrained &&
+                     (!pending.sampled || allow_ubtree_sampled);
   rq.pos = pending.base;
   rq.n = static_cast<int>(pending.width) - 1;
   rq.sampled = pending.sampled;
@@ -1419,7 +1756,57 @@ Dflash2::Request Session::D2Request(const PendingDecode& pending,
 
 void Session::D2Append(PendingDecode& pending, const Dflash2::Request& rq,
                        int width, bool stop_at_eos) {
-  pending.d2_drafts = 0;
+  if (!pending.dmtp)
+    pending.d2_drafts = 0;
+  pending.is_tree = false;
+  if (rq.enable_ubtree && !rq.constrained && width > 0) {
+    pending.tree_parents[0] = 0xFFu;
+    pending.tree_depths[0] = 0u;
+    pending.tree_cond_p[0] = 1.0F;
+    int remap[8] = {0, -1, -1, -1, -1, -1, -1, -1};
+    bool non_linear = false;
+    for (int j = 0; j < width && j < rq.n; ++j) {
+      const int orig_par = rq.tree_parents[j];
+      if (orig_par < 0 || orig_par > j || remap[orig_par] < 0) continue;
+      const int par = remap[orig_par];
+      if (par > 0 && stop_at_eos && model_->IsStopToken(pending.chain[par])) continue;
+      const int u = static_cast<int>(pending.chain.size());
+      if (u >= 8) break;
+      remap[j + 1] = u;
+      const std::int32_t token = rq.tokens[j];
+      pending.chain.push_back(token);
+      pending.tree_parents[u] = static_cast<std::uint8_t>(par);
+      pending.tree_depths[u] = static_cast<std::uint8_t>(pending.tree_depths[par] + 1u);
+      pending.tree_cond_p[u] = rq.top[j];
+      pending.d2_top[pending.d2_drafts++] = rq.top[j];
+      if (pending.sampled) {
+        MtpProposal proposal;
+        proposal.size = Dflash2::kTopK;
+        for (int c = 0; c < Dflash2::kTopK; ++c) {
+          proposal.ids[c] = static_cast<sampling::TokenId>(rq.ids[j][c]);
+          proposal.probabilities[c] =
+              static_cast<float>(rq.mass[j][c]) / static_cast<float>(1U << 24);
+        }
+        proposal.token = static_cast<sampling::TokenId>(token);
+        proposal.probability = rq.confidence[j];
+        pending.proposals.push_back(proposal);
+      }
+      if (par != u - 1) non_linear = true;
+    }
+    pending.width = pending.chain.size();
+    if (non_linear && pending.chain.size() >= 3 && session_) {
+      pending.is_tree = true;
+      session_->SetTreeTopology(
+          pending.tree_parents.data(), pending.tree_depths.data(),
+          static_cast<std::uint32_t>(pending.chain.size()));
+    } else if (!non_linear && !pending.sampled &&
+               pending.chain.size() < pending.lookup_cap &&
+               !(stop_at_eos && model_->IsStopToken(pending.chain.back()))) {
+      (void)AppendLookup(pending, stop_at_eos);
+    }
+    pending.speculative = pending.chain.size() > 1;
+    return;
+  }
   for (int j = 0; j < width && j < rq.n; ++j) {
     const std::int32_t token = rq.tokens[j];
     pending.chain.push_back(token);
@@ -1460,7 +1847,9 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
     auto& session = *requests[i].session;
     if (p.chain.empty())
       continue;
-    if (!p.d2 || p.chain.size() != 1 || p.width < 2 ||
+    const std::size_t expect_chain = p.dmtp ? 2u : 1u;
+    const std::size_t min_width = p.dmtp ? 3u : 2u;
+    if (!p.d2 || p.chain.size() != expect_chain || p.width < min_width ||
         session.session_->Cancelled()) {
       if (p.d2) {  // nothing to propose: the chain stays as it is
         p.width = p.chain.size();
@@ -1471,7 +1860,15 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
       continue;
     }
     who[n] = i;
-    rq[n++] = session.D2Request(p, *requests[i].sampler, p.chain.front());
+    rq[n] = session.D2Request(p, *requests[i].sampler, p.chain.front());
+    if (p.dmtp) {
+      rq[n].t1 = p.draft;
+      rq[n].t1_hidden = session.session_->mtp_t1_hidden();
+      rq[n].n = std::min(static_cast<int>(p.width) - 2, Dflash2::kMaxDraft - 1);
+      rq[n].enable_ubtree = false;
+    }
+    if (requests.size() > 1) rq[n].enable_ubtree = false;
+    ++n;
   }
   if (n == 0)
     return;
@@ -1506,17 +1903,37 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
   // decodes alone: a seeded request then replays the same text in any batch.
   // Its rows are fixed rows of the greedy sessions' joint widths.
   std::array<int, Dflash2::kMaxSessions> widths{}, greedy{};
+  std::array<std::array<float, Dflash2::kMaxDraft>, Dflash2::kMaxSessions>
+      joint_tops{};
   int joint = 0;
+  bool any_dmtp = false;
   for (int g = 0; g < n; ++g) {
     const auto& p = pending[who[g]];
+    if (p.dmtp) {
+      any_dmtp = true;
+      joint_tops[g][0] = p.d2_top[0];
+      for (int k = 0; k < rq[g].n; ++k)
+        joint_tops[g][1 + k] = rq[g].top[k];
+    }
     if (!p.sampled) {
       greedy[joint++] = g;
       continue;
     }
-    widths[g] = ChooseDflash2Width(rq[g].top.data(), rq[g].n,
-                                   requests[who[g]].session->d2_cal_sampled_,
-                                   p.base, Dflash2Costs::Draft(1), false);
-    fixed_rows += 1 + widths[g];
+    const double tscale = requests[who[g]].session->model_->DflashTargetScale();
+    if (p.dmtp) {
+      const int total_w = ChooseDflash2Width(
+          joint_tops[g].data(), 1 + rq[g].n,
+          requests[who[g]].session->d2_cal_sampled_, p.base,
+          Dflash2Costs::Draft(1) + 3.75, false, tscale, 1.0);
+      widths[g] = std::clamp(total_w - 1, 0, rq[g].n);
+      fixed_rows += 2 + widths[g];
+    } else {
+      widths[g] = ChooseDflash2Width(rq[g].top.data(), rq[g].n,
+                                     requests[who[g]].session->d2_cal_sampled_,
+                                     p.base, Dflash2Costs::Draft(1), false,
+                                     tscale, 1.0);
+      fixed_rows += 1 + widths[g];
+    }
     ++fixed_sessions;
   }
   if (joint != 0) {
@@ -1526,16 +1943,26 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
     std::uint32_t context = 0;
     for (int j = 0; j < joint; ++j) {
       const int g = greedy[j];
-      conf[j] = rq[g].top.data();
-      count[j] = rq[g].n;
+      const auto& p = pending[who[g]];
+      conf[j] = p.dmtp ? joint_tops[g].data() : rq[g].top.data();
+      count[j] = p.dmtp ? (1 + rq[g].n) : rq[g].n;
       cal[j] = &requests[who[g]].session->d2_cal_;
-      context = std::max<std::uint32_t>(context, pending[who[g]].base);
+      context = std::max<std::uint32_t>(context, p.base);
     }
+    const double batch_tscale =
+        requests[who[greedy[0]]].session->model_->DflashTargetScale();
+    const double batch_draft_ms =
+        Dflash2Costs::Draft(n) + (any_dmtp ? 3.75 : 0.0);
     ChooseDflash2BatchWidths(joint, conf.data(), count.data(), cal.data(),
-                             context, Dflash2Costs::Draft(n), true,
-                             joint_widths.data(), fixed_rows, fixed_sessions);
-    for (int j = 0; j < joint; ++j)
-      widths[greedy[j]] = joint_widths[j];
+                             context, batch_draft_ms, true,
+                             joint_widths.data(), fixed_rows, fixed_sessions,
+                             batch_tscale);
+    for (int j = 0; j < joint; ++j) {
+      const int g = greedy[j];
+      widths[g] = pending[who[g]].dmtp
+                      ? std::clamp(joint_widths[j] - 1, 0, rq[g].n)
+                      : joint_widths[j];
+    }
   }
   for (int g = 0; g < n; ++g)
     requests[who[g]].session->D2Append(pending[who[g]], rq[g], widths[g],
@@ -1590,10 +2017,11 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // still backs off to AR.
   std::uint32_t drafts = 0;
   const bool d2 = D2Enabled() && cap > 1;
+  const bool dmtp = DmtpEnabled() && cap > 1;
   if (d2)  // propose the full block; the policy picks the width after
     drafts = std::min<std::uint32_t>(static_cast<std::uint32_t>(cap - 1),
                                      model_->options_.max_draft_tokens);
-  if (MtpEnabled() && cap > 1) {
+  if (MtpEnabled() && !dmtp && cap > 1) {
     drafts = batch_drafts ? std::min<std::uint32_t>(*batch_drafts, cap - 1)
                           : draft_length_.Choose(
                                 static_cast<std::uint32_t>(cap - 1),
@@ -1608,9 +2036,50 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     result->stop = true;
     return true;
   }
-  const auto anchor = static_cast<std::int32_t>(sampler.Sample(logits_));
-  auto anchor_logprobs =
-      sampling::CollectLogprobs(logits_, anchor, sampler.config().logprobs);
+  std::int32_t anchor = 0;
+  std::optional<sampling::TokenLogprobs> anchor_logprobs;
+  bool used_cached_anchor = false;
+  if (cached_frontier_.valid && !sampler.config().logprobs &&
+      !sampler.ForcedToken()) {
+    const auto draw = sampler.SaveDrawState();
+    if (draw.pending.has_value()) {
+      sampler.RestoreDrawState({draw.rng, std::nullopt});
+      anchor = static_cast<std::int32_t>(*draw.pending);
+      used_cached_anchor = true;
+    } else if (cached_frontier_.is_greedy &&
+               sampler.config().temperature == 0.0F &&
+               !sampler.config().penalties_enabled() &&
+               std::isfinite(cached_frontier_.greedy_value) &&
+               sampler.CanSelectArgmax(
+                   static_cast<sampling::TokenId>(cached_frontier_.greedy_index),
+                   /*penalties_applied=*/true)) {
+      anchor = cached_frontier_.greedy_index;
+      used_cached_anchor = true;
+    } else if (!cached_frontier_.is_greedy &&
+               sampler.config().uses_random_sampling() &&
+               !sampler.config().penalties_enabled() &&
+               !sampler.NeedsConstraintMask() &&
+               sampler.config().top_k > 0 &&
+               std::size_t(sampler.config().top_k) <= kMtpCandidates &&
+               cached_frontier_.candidate_count > 0) {
+      auto dist = sampler.TryDistributionFromCandidates(
+          std::span<const sampling::LogitCandidate>(
+              cached_frontier_.candidates.data(),
+              cached_frontier_.candidate_count),
+          kMtpCandidates);
+      if (dist) {
+        anchor = static_cast<std::int32_t>(
+            dist->Sample(sampler.mutable_rng_state()));
+        used_cached_anchor = true;
+      }
+    }
+  }
+  if (!used_cached_anchor) {
+    EnsureHostLogits();
+    anchor = static_cast<std::int32_t>(sampler.Sample(logits_));
+    anchor_logprobs =
+        sampling::CollectLogprobs(logits_, anchor, sampler.config().logprobs);
+  }
   if (is_stop(anchor)) {
     result->terminal_logprobs = std::move(anchor_logprobs);
     result->stop = true;
@@ -1628,6 +2097,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     return true;
   }
 
+  if (session_) session_->ClearTreeTopology();
   const std::uint32_t base = static_cast<std::uint32_t>(tokens_.size());
   const bool sampled = sampler.config().uses_random_sampling();
   const bool gpu_greedy = sampler.config().temperature == 0.0F;
@@ -1690,24 +2160,172 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // (thinking-heavy copy prompts +5.5%; resumed copies keep their rule).
   if (AppendLookup(*pending, stop_at_eos, 3, sampled,
                    d2 && copy_trust_ < 0.5F)) {
-    return defer_head || d2 || DraftCatchUp(anchor, false, error_msg);
+    return defer_head || (d2 && !dmtp) || DraftCatchUp(anchor, false, error_msg);
   }
   pending->lookup_cap = std::min(pending->lookup_cap, cap);
   if (d2) {
     pending->d2 = true;
+    pending->dmtp = dmtp;
     pending->gated = false;
+    if (dmtp) {
+      if (allow_subset && !SyncDraftVocab(error_msg))
+        return false;
+      pending->draft_subset =
+          allow_subset && model_->draft_subset_ &&
+          draft_vocab_.Fits(anchor, [&](std::int32_t token) {
+            return model_->InDraftSubset(token);
+          });
+    }
     model_->dflash_->Rebuild(exec.stream(), d2_);
     // A restored or reused context without drafter rows restarts it here.
     if (!Dflash2::Ready(d2_, base))
       d2_.first = d2_.valid = base;
     if (defer_head)
       return true;
+    if (dmtp) {
+      if (!DraftCatchUp(anchor, true, error_msg,
+                        sampled ? &pending->candidates : nullptr,
+                        pending->draft_subset)) {
+        return false;
+      }
+      pending->draft = draft_token_;
+      pending->draft_confidence = draft_confidence_;
+      if (sampled) {
+        AppendDraft(*pending);
+        pending->d2_top[0] = pending->proposals.back().probability;
+      } else {
+        if (sampler.HasConstraint() || sampler.ForcedToken()) {
+          if (!sampler.CanSelectArgmax(
+                  static_cast<sampling::TokenId>(pending->draft), true)) {
+            pending->width = pending->chain.size();
+            pending->speculative = false;
+            return true;
+          }
+        }
+        pending->chain.push_back(pending->draft);
+        pending->d2_top[0] = pending->draft_confidence;
+      }
+      pending->d2_drafts = 1;
+      if ((stop_at_eos && model_->IsStopToken(pending->draft)) ||
+          pending->width <= 2) {
+        pending->width = pending->chain.size();
+        pending->speculative = pending->chain.size() > 1;
+        return true;
+      }
+    }
     Dflash2::Request rq = D2Request(*pending, sampler, anchor);
+    if (dmtp) {
+      rq.t1 = pending->draft;
+      rq.t1_hidden = session_->mtp_t1_hidden();
+      rq.n = std::min(static_cast<int>(pending->width) - 2, Dflash2::kMaxDraft - 1);
+      rq.enable_ubtree = false;
+    }
+    const auto t_pr0 = EngProfOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     model_->dflash_->Propose(exec.stream(), std::span(&rq, 1));
+    if (EngProfOn()) {
+      g_last_propose_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_pr0).count();
+    }
     ConstrainDflash2Drafts(rq, sampler);
     const auto& cal = sampled ? d2_cal_sampled_ : d2_cal_;
-    const int w = ChooseDflash2Width(rq.top.data(), rq.n, cal, base,
-                                     Dflash2Costs::Draft(1), !sampled);
+    bool el_halted = false;
+    double surv_mult = 1.0;
+    if (session_) {
+      el_halted = session_->echolock_halted();
+      if (const auto* ad = model_->device_->loop_adapter();
+          ad != nullptr && ad->echolock_mode >= 1 && !sampled) {
+        const float sr = session_->echolock_sr_clean();
+        const float cs = session_->echolock_exit_cos();
+        if (sr < ad->echolock_tau_sr && cs >= ad->echolock_tau_cos) {
+          surv_mult = 1.02;
+        } else if (sr > 0.45f) {
+          surv_mult = 0.92;
+        }
+      }
+    }
+    const double tscale = model_->DflashTargetScale(
+        el_halted && model_->device_->loop_adapter() != nullptr &&
+        model_->device_->loop_adapter()->echolock_mode >= 2);
+    int w = 0;
+    if (rq.enable_ubtree && !rq.constrained) {
+      static const int fixed_tree_w = [] {
+        const char* env = std::getenv("GUFO_D2_FIXED_WIDTH");
+        return env != nullptr ? std::atoi(env) : -1;
+      }();
+      if (fixed_tree_w >= 0) {
+        w = std::min(rq.n, fixed_tree_w);
+      } else {
+        double node_surv[8] = {1.0};
+        double rem_surv[8] = {1.0};
+        int child_seen[8] = {0};
+        int sib_rows = 0;
+        double expect = 1.0;
+        const double d_ms = Dflash2Costs::Draft(1);
+        double best_rate = 1.0 / (d_ms + Dflash2Costs::Verify(1, base, 1, tscale));
+        for (int m = 1; m <= rq.n; ++m) {
+          const int par = rq.tree_parents[m - 1];
+          if (par < 0 || par >= m || node_surv[par] <= 0.0) {
+            if (sampled) break;
+            continue;
+          }
+          const bool is_first_child = (child_seen[par] == 0);
+          child_seen[par] += 1;
+          if (!is_first_child) sib_rows += 1;
+          if (sampled) {
+            // Strictly pre-draw survival + online calibrated sibling acceptance + zero-lookahead!
+            const double ep = std::clamp(
+                (is_first_child ? cal.Estimate(rq.top[m - 1])
+                                : d2_cal_sib_.Estimate(rq.top[m - 1])) *
+                    surv_mult,
+                0.01, 0.995);
+            const double base_s = is_first_child ? node_surv[par] : rem_surv[par];
+            node_surv[m] = base_s * ep;
+            rem_surv[m] = node_surv[m];
+            rem_surv[par] = base_s * (1.0 - ep);
+          } else {
+            const double ep =
+                std::clamp(cal.Estimate(rq.top[m - 1]) * surv_mult, 0.01, 0.999);
+            node_surv[m] = node_surv[par] * ep;
+          }
+          expect += node_surv[m];
+          const double v_ms =
+              Dflash2Costs::VerifyTree(m + 1, sib_rows, base, tscale);
+          const double rate = expect / (d_ms + v_ms);
+          if (rate > best_rate) {
+            best_rate = rate;
+            w = m;
+          } else if (sampled) {
+            // Strict stopping rule: guarantees 0.000% lookahead bias!
+            break;
+          }
+          if (!sampled && stop_at_eos && model_->IsStopToken(rq.tokens[m - 1])) {
+            node_surv[m] = 0.0;
+          }
+        }
+      }
+    } else if (dmtp) {
+      static const int fixed_dmtp_w = [] {
+        const char* env = std::getenv("GUFO_D2_FIXED_WIDTH");
+        return env != nullptr ? std::atoi(env) : -1;
+      }();
+      if (fixed_dmtp_w >= 0) {
+        w = std::min(rq.n, std::max(0, fixed_dmtp_w - 1));
+      } else {
+        std::array<float, Dflash2::kMaxDraft> joint_top{};
+        joint_top[0] = pending->d2_top[0];
+        for (int j = 0; j < rq.n; ++j)
+          joint_top[1 + j] = rq.top[j];
+        // DMTP pays both native MTP catch-up (~2.5ms) and 5-layer HC draft (~2.6ms).
+        const double dmtp_draft_ms = Dflash2Costs::Draft(1) + 3.75;
+        const int total_w = ChooseDflash2Width(
+            joint_top.data(), 1 + rq.n, cal, base, dmtp_draft_ms,
+            !sampled, tscale, surv_mult);
+        w = std::clamp(total_w - 1, 0, rq.n);
+      }
+    } else {
+      w = ChooseDflash2Width(rq.top.data(), rq.n, cal, base,
+                             Dflash2Costs::Draft(1), !sampled,
+                             tscale, surv_mult);
+    }
     D2Append(*pending, rq, w, stop_at_eos);
     return true;
   }
@@ -1726,6 +2344,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   pending->sampled_subset_cost =
       sampled && gpu_verification && pending->draft_subset &&
       std::min(max_tokens, room) > 2 * exec.max_speculative();
+  const bool trim_last = !defer_head && !batch_drafts && occupancy <= 1 &&
+      !sampled && gpu_greedy && !sampler.HasConstraint() &&
+      !d2 && !dmtp && tokens_.size()<4096;
+  if (trim_last) pending->gate = 0.85F;
   if (!defer_head && !DraftCatchUp(anchor, true, error_msg,
                                    sampled ? &pending->candidates : nullptr,
                                    pending->draft_subset)) {
@@ -1744,6 +2366,12 @@ bool Session::PrepareDecode(const DecodeRequest& request,
         break;
       }
       if (GateStops(*pending)) {
+        // The anchor has already been replayed through MTP. If the
+        // only tentative proposal is removed, use ordinary target decode.
+        if (trim_last && pending->draft_confidence < 0.50F) {
+          pending->chain.pop_back();
+          pending->speculative = pending->chain.size()>1;
+        }
         pending->width = pending->chain.size();
         break;
       }
@@ -1781,6 +2409,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
     return request.stop_at_eos && model_->IsStopToken(token);
   };
   if (!pending.speculative) {
+    cached_frontier_.Clear();
     draft_length_.ObserveArToken();
     D2Commit(false, base, 1, pending.batch_offset);
     hidden_base_ = base;
@@ -1790,10 +2419,23 @@ bool Session::FinishDecode(const DecodeRequest& request,
     return true;
   }
   sampler.Accept(static_cast<sampling::TokenId>(anchor));
+  const bool igv_greedy =
+      pending.in_graph_verify == rocm::Executor::InGraphVerify::kGreedy;
+  const bool igv_sampled =
+      pending.in_graph_verify == rocm::Executor::InGraphVerify::kSampled;
   std::array<rocm::ArgmaxCandidate, rocm::Executor::kWideRows - 1> greedy{};
-  if (gpu_greedy &&
-      !exec.GreedyMtpPredictions(std::span(greedy).first(k - 1), sampler,
-                                 std::span(chain).subspan(1), error_msg)) {
+  std::array<rocm::ArgmaxCandidate, 8> igv_greedy_all{};
+  if (igv_greedy) {
+    const auto res = exec.InGraphGreedyResults(k);
+    for (std::uint32_t r = 0; r < k; ++r) {
+      igv_greedy_all[r] = res[r];
+      if (r + 1 < k) greedy[r] = res[r];
+    }
+  } else if (gpu_greedy &&
+             !exec.GreedyMtpPredictions(
+                 std::span(greedy).first(k - 1), sampler,
+                 std::span(chain).subspan(1), error_msg,
+                 pending.is_tree ? pending.tree_parents.data() : nullptr)) {
     return false;
   }
   std::uint32_t keep = 1;
@@ -1816,18 +2458,139 @@ bool Session::FinishDecode(const DecodeRequest& request,
   if (gpu_verification && !gpu_greedy) {
     // Accepting the anchor may activate a tool grammar, reasoning budget,
     // or exceed the bounded penalty workspace. Keep the complete-row path.
-    if (!rocm::Executor::CanCompactMtpVerification(sampler) ||
-        (k > exec.max_speculative() &&
-         !rocm::Executor::CanCompactWideVerification(sampler, k))) {
+    if (igv_sampled && !sampler.NeedsConstraintMask() &&
+        !sampler.ForcedToken() && rocm::Executor::CanCompactMtpVerification(sampler)) {
+      for (std::uint32_t r = 0; r + 1 < k; ++r) {
+        candidates[r] = exec.InGraphSampledRow(r);
+      }
+    } else if (!rocm::Executor::CanCompactMtpVerification(sampler) ||
+               (k > exec.max_speculative() &&
+                !rocm::Executor::CanCompactWideVerification(sampler, k))) {
       if (!download_remaining(0))
         return false;
-    } else if (!exec.SampledMtpCandidates(std::span(candidates).first(k - 1),
-                                          sampler, std::span(chain).subspan(1),
-                                          error_msg)) {
+    } else if (!exec.SampledMtpCandidates(
+                   std::span(candidates).first(k - 1), sampler,
+                   std::span(chain).subspan(1), error_msg,
+                   pending.is_tree ? pending.tree_parents.data() : nullptr)) {
       return false;
     }
   }
-  if (sampled) {
+  std::vector<std::uint32_t> tree_win_rows;
+  if (sampled && pending.is_tree) {
+    auto eval_target_at =
+        [&](std::uint32_t row_idx) -> std::optional<sampling::SamplingDistribution> {
+      if (gpu_verification && !cpu_rows) {
+        auto compact = sampler.TryDistributionFromCandidates(
+            candidates[row_idx], kMtpCandidates);
+        if (compact) return compact;
+        verify_logits_.resize(
+            std::max<std::size_t>(exec.max_speculative(), k) * vocab);
+        auto row = std::span(verify_logits_).subspan(row_idx * vocab, vocab);
+        if (!exec.ReadVerificationRows(row_idx, row, error_msg))
+          return std::nullopt;
+        return sampler.Distribution(std::span<const float>(row));
+      }
+      return sampler.Distribution(
+          std::span<const float>(verify_logits_).subspan(row_idx * vocab, vocab));
+    };
+
+    tree_win_rows.reserve(k);
+    tree_win_rows.push_back(0);
+    std::uint32_t cur = 0;
+    while (cur + 1 < k) {
+      std::uint32_t children[8]{};
+      std::uint32_t n_ch = 0;
+      for (std::uint32_t ch = cur + 1; ch < k; ++ch) {
+        if (pending.tree_parents[ch] == cur) {
+          children[n_ch++] = ch;
+        }
+      }
+      if (n_ch == 0) break;
+
+      auto dist_opt = eval_target_at(cur);
+      if (!dist_opt) return false;
+      sampling::SamplingDistribution cur_dist = std::move(*dist_opt);
+
+      bool accepted_any = false;
+      bool emitted_corr = false;
+      for (std::uint32_t ci = 0; ci < n_ch; ++ci) {
+        const std::uint32_t ch = children[ci];
+        const auto& prop = proposals[ch - 1];
+        if (prop.size == 0 || prop.size > kMtpCandidates ||
+            prop.token >= vocab || !std::isfinite(prop.probability) ||
+            prop.probability <= 0.0f || prop.probability > 1.0f) {
+          AssignError(error_msg, "invalid UBTree sampled proposal");
+          return false;
+        }
+        if (sampler.Uniform() * static_cast<double>(prop.probability) <
+            cur_dist.probability(prop.token)) {
+          accepted_any = true;
+          if (is_stop(chain[ch])) {
+            stop_token = chain[ch];
+            result->stop = true;
+          } else {
+            sampler.Accept(static_cast<sampling::TokenId>(chain[ch]));
+            tree_win_rows.push_back(ch);
+            cur = ch;
+          }
+          break;
+        }
+        if (ci + 1 == n_ch) {
+          const auto token = static_cast<std::int32_t>(cur_dist.SampleResidual(
+              std::span(prop.ids).first(prop.size),
+              std::span(prop.probabilities).first(prop.size),
+              sampler.mutable_rng_state()));
+          if (is_stop(token)) {
+            stop_token = token;
+            result->stop = true;
+          } else {
+            correction = token;
+          }
+          emitted_corr = true;
+          break;
+        }
+        std::vector<sampling::Probability> res_entries;
+        res_entries.reserve(cur_dist.entries().size());
+        double res_sum = 0.0;
+        for (const auto& e : cur_dist.entries()) {
+          double qv = 0.0;
+          for (std::size_t q_i = 0; q_i < prop.size; ++q_i) {
+            if (prop.ids[q_i] == e.token) {
+              qv += static_cast<double>(prop.probabilities[q_i]);
+            }
+          }
+          const double diff = e.value - qv;
+          if (diff > 0.0) {
+            res_entries.push_back({e.token, diff});
+            res_sum += diff;
+          }
+        }
+        if (res_entries.empty() || !(res_sum > 0.0)) {
+          const auto token = static_cast<std::int32_t>(
+              cur_dist.Sample(sampler.mutable_rng_state()));
+          if (is_stop(token)) {
+            stop_token = token;
+            result->stop = true;
+          } else {
+            correction = token;
+          }
+          emitted_corr = true;
+          break;
+        }
+        cur_dist = sampling::SamplingDistribution(std::move(res_entries));
+      }
+      if (!accepted_any || result->stop || emitted_corr) break;
+    }
+    keep = static_cast<std::uint32_t>(tree_win_rows.size());
+    const bool copy_vlog_sampled =
+        !(igv_sampled && gpu_verification && !cpu_rows && !result->stop &&
+          !sampler.config().logprobs && !sampler.NeedsConstraintMask() &&
+          !sampler.ForcedToken());
+    if (!exec.CommitTreePath(*session_, tree_win_rows, k, error_msg,
+                             copy_vlog_sampled)) {
+      return false;
+    }
+  } else if (sampled) {
     // Target rows are evaluated with the draft prefix accepted on a copy.
     auto walk = sampler;
     const auto target =
@@ -1873,7 +2636,58 @@ bool Session::FinishDecode(const DecodeRequest& request,
       }
     }
   }
-  while (!sampled && keep < k) {
+  if (pending.is_tree && !sampled) {
+    tree_win_rows.reserve(k);
+    tree_win_rows.push_back(0);
+    std::uint32_t cur = 0;
+    while (cur + 1 < k) {
+      std::int32_t pred_tok = -1;
+      if (gpu_greedy && !cpu_rows) {
+        const auto& prediction = greedy[cur];
+        if (!std::isfinite(prediction.value)) {
+          AssignError(error_msg, "logit distribution contains no finite values");
+          return false;
+        }
+        if (!sampler.CanSelectArgmax(prediction.index, /*penalties_applied=*/true)) {
+          if (!download_remaining(0))
+            return false;
+          continue;
+        }
+        pred_tok = prediction.index;
+      } else {
+        auto copy_s = sampler;
+        pred_tok = static_cast<std::int32_t>(copy_s.Sample(
+            std::span<const float>(verify_logits_).subspan(cur * vocab, vocab)));
+      }
+      if (is_stop(pred_tok)) {
+        stop_token = pred_tok;
+        result->stop = true;
+        break;
+      }
+      std::uint32_t matched_ch = 0;
+      for (std::uint32_t ch = cur + 1; ch < k; ++ch) {
+        if (pending.tree_parents[ch] == cur && chain[ch] == pred_tok) {
+          matched_ch = ch;
+          break;
+        }
+      }
+      if (matched_ch == 0) {
+        break;
+      }
+      sampler.Accept(static_cast<sampling::TokenId>(pred_tok));
+      tree_win_rows.push_back(matched_ch);
+      cur = matched_ch;
+    }
+    keep = static_cast<std::uint32_t>(tree_win_rows.size());
+    const bool copy_vlog_greedy =
+        !(igv_greedy && gpu_verification && !cpu_rows && !result->stop &&
+          !sampler.config().logprobs && !sampler.HasConstraint());
+    if (!exec.CommitTreePath(*session_, tree_win_rows, k, error_msg,
+                             copy_vlog_greedy)) {
+      return false;
+    }
+  }
+  while (!pending.is_tree && !sampled && keep < k) {
     if (gpu_greedy && !cpu_rows) {
       const auto& prediction = greedy[keep - 1];
       if (!std::isfinite(prediction.value)) {
@@ -1922,22 +2736,78 @@ bool Session::FinishDecode(const DecodeRequest& request,
     std::vector<float> raw(rows * vocab);
     if (rows && !exec.ReadVerificationRows(0, raw, error_msg))
       return false;
-    for (std::uint32_t i = 1; i < keep; ++i)
+    for (std::uint32_t i = 1; i < keep; ++i) {
+      const std::int32_t kept_tok = pending.is_tree ? chain[tree_win_rows[i]] : chain[i];
       result->logprobs.push_back(*sampling::CollectLogprobs(
-          std::span<const float>(raw).subspan((i - 1) * vocab, vocab), chain[i],
+          std::span<const float>(raw).subspan((i - 1) * vocab, vocab), kept_tok,
           sampler.config().logprobs));
+    }
     if (stop_token)
       result->terminal_logprobs = sampling::CollectLogprobs(
           std::span<const float>(raw).subspan((keep - 1) * vocab, vocab),
           *stop_token, sampler.config().logprobs);
   }
   D2Commit(false, base, keep, pending.batch_offset);
+  const std::uint32_t win_row =
+      (pending.is_tree && !tree_win_rows.empty()) ? tree_win_rows[keep - 1]
+                                                  : (keep - 1);
+  const bool defer_frontier =
+      gpu_verification && !cpu_rows && !result->stop &&
+      !sampler.config().logprobs &&
+      ((igv_greedy && !sampler.HasConstraint()) ||
+       (igv_sampled && !sampler.NeedsConstraintMask() &&
+        !sampler.ForcedToken()));
+  if (defer_frontier) {
+    cached_frontier_.Clear();
+    cached_frontier_.valid = true;
+    cached_frontier_.gpu_row = win_row;
+    cached_frontier_.logits_gen = exec.logits_gen();
+    cached_frontier_.logits_deferred = true;
+    if (igv_greedy) {
+      cached_frontier_.is_greedy = true;
+      cached_frontier_.greedy_value = igv_greedy_all[win_row].value;
+      cached_frontier_.greedy_index = igv_greedy_all[win_row].index;
+    } else {
+      cached_frontier_.is_greedy = false;
+      const auto f_cands = exec.InGraphSampledRow(win_row);
+      const auto cnt =
+          std::min<std::size_t>(f_cands.size(), cached_frontier_.candidates.size());
+      std::copy_n(f_cands.data(), cnt, cached_frontier_.candidates.data());
+      cached_frontier_.candidate_count = static_cast<std::uint32_t>(cnt);
+    }
+  } else {
+    cached_frontier_.Clear();
+  }
   if (!exec.Rollback(
           *session_, keep, error_msg,
-          gpu_verification && !cpu_rows ? logits_.data() : nullptr)) {
+          (gpu_verification && !cpu_rows && !defer_frontier) ? logits_.data()
+                                                             : nullptr)) {
     return false;
   }
-  if (pending.d2) {
+  if (pending.d2 && pending.is_tree && !tree_win_rows.empty()) {
+    auto& cal = sampled ? d2_cal_sampled_ : d2_cal_;
+    for (std::size_t idx = 0; idx < tree_win_rows.size(); ++idx) {
+      const std::uint32_t u = tree_win_rows[idx];
+      if (u + 1 >= k || (idx + 1 == tree_win_rows.size() && result->stop))
+        break;
+      const std::uint32_t win_ch =
+          (idx + 1 < tree_win_rows.size()) ? tree_win_rows[idx + 1] : 0;
+      bool first_seen = false;
+      for (std::uint32_t ch = u + 1; ch < k; ++ch) {
+        if (pending.tree_parents[ch] != u) continue;
+        const bool hit = (ch == win_ch);
+        if (!first_seen) {
+          cal.Observe(pending.tree_cond_p[ch], hit);
+          first_seen = true;
+          if (hit || !sampled) break;
+        } else {
+          // Sibling 0 rejected so residual sibling ch was actually tested!
+          d2_cal_sib_.Observe(pending.tree_cond_p[ch], hit);
+          if (hit) break;
+        }
+      }
+    }
+  } else if (pending.d2) {
     // Calibrate on the observed drafts: those kept and the first rejected.
     auto& cal = sampled ? d2_cal_sampled_ : d2_cal_;
     const std::uint32_t seen =
@@ -1946,12 +2816,24 @@ bool Session::FinishDecode(const DecodeRequest& request,
       cal.Observe(pending.d2_top[j], j + 1 < keep);
   }
   if (!gpu_verification || cpu_rows) {
-    std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,
+    const std::size_t last_r =
+        (pending.is_tree && !tree_win_rows.empty()) ? tree_win_rows[keep - 1] : (keep - 1);
+    std::copy_n(verify_logits_.data() + last_r * vocab, vocab,
                 logits_.begin());
   }
   hidden_base_ = base;
-  tokens_.insert(tokens_.end(), chain.begin(), chain.begin() + keep);
-  result->tokens.assign(chain.begin(), chain.begin() + keep);
+  if (pending.is_tree && !tree_win_rows.empty()) {
+    result->tokens.clear();
+    result->tokens.reserve(keep);
+    for (std::uint32_t r = 0; r < keep; ++r) {
+      const std::int32_t tok = chain[tree_win_rows[r]];
+      tokens_.push_back(tok);
+      result->tokens.push_back(tok);
+    }
+  } else {
+    tokens_.insert(tokens_.end(), chain.begin(), chain.begin() + keep);
+    result->tokens.assign(chain.begin(), chain.begin() + keep);
+  }
   stats_.cycles += 1;
   stats_.drafted += k - 1;
   stats_.accepted += keep - 1;
@@ -2063,12 +2945,49 @@ bool Session::DecodeStep(std::size_t max_tokens,
             pending.gpu_verification ? nullptr : verify_logits_.data(),
             error_msg))
       return false;
-  } else if (!exec.Forward(
-                 *session_, pending.chain, pending.chain.size(), logits,
-                 pending.speculative ? rocm::Executor::ForwardMode::kVerify
-                                     : rocm::Executor::ForwardMode::kDecode,
-                 error_msg)) {
-    return false;
+  } else {
+    static const bool ingraph_verify_enabled = [] {
+      const char* e = std::getenv("GUFO_INGRAPH_VERIFY");
+      return e != nullptr && std::string_view(e) != "0";
+    }();
+    rocm::Executor::InGraphVerify igv = rocm::Executor::InGraphVerify::kNone;
+    if (ingraph_verify_enabled && pending.speculative &&
+        pending.gpu_verification && pending.chain.size() <= 8 &&
+        !sampler.config().penalties_enabled() && !sampler.ForcedToken() &&
+        !sampler.config().logprobs) {
+      if (pending.gpu_greedy &&
+          exec.InGraphVerifyReady(rocm::Executor::InGraphVerify::kGreedy)) {
+        igv = rocm::Executor::InGraphVerify::kGreedy;
+      } else if (pending.sampled && !sampler.HasConstraint() &&
+                 !sampler.NeedsConstraintMask() &&
+                 sampler.config().top_k > 0 &&
+                 std::size_t(sampler.config().top_k) <= kMtpCandidates &&
+                 exec.InGraphVerifyReady(
+                     rocm::Executor::InGraphVerify::kSampled)) {
+        igv = rocm::Executor::InGraphVerify::kSampled;
+      }
+    }
+    pending.in_graph_verify = igv;
+    const auto t_f0 = EngProfOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (!exec.Forward(
+            *session_, pending.chain, pending.chain.size(), logits,
+            pending.speculative ? rocm::Executor::ForwardMode::kVerify
+                                : rocm::Executor::ForwardMode::kDecode,
+            error_msg, {}, {}, igv)) {
+      return false;
+    }
+    const auto t_f1 = EngProfOn() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool ok = FinishDecode(request, pending, error_msg);
+    if (EngProfOn()) {
+      const auto t_f2 = std::chrono::steady_clock::now();
+      GetEngProf().Add(
+          g_last_propose_us,
+          std::chrono::duration<double, std::micro>(t_f1 - t_f0).count(),
+          std::chrono::duration<double, std::micro>(t_f2 - t_f1).count());
+      g_last_propose_us = 0.0;
+    }
+    valid_ = ok;
+    return ok;
   }
   const bool ok = FinishDecode(request, pending, error_msg);
   valid_ = ok;
@@ -2219,10 +3138,12 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   }
   auto& exec = *requests.front().session->model_->executor_;
   std::optional<std::uint32_t> batch_drafts;
+  bool clipped_by_tail = false;
   std::uint32_t batch_context = 0;
   auto& policy = requests.front().session->model_->batch_policy_;
-  if (std::ranges::all_of(
-          requests, [](const auto& r) { return r.session->MtpEnabled(); }) &&
+  if (std::ranges::all_of(requests, [](const auto& r) {
+        return r.session->MtpEnabled() && !r.session->D2Enabled();
+      }) &&
       std::ranges::none_of(requests, [](const auto& request) {
         return request.sampler->config().uses_random_sampling();
       })) {
@@ -2237,8 +3158,27 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
                      (cap != 0)};
       batch_context = std::max(batch_context, r.session->Position());
     }
-    batch_drafts =
-        policy.Choose(std::span(rows).first(requests.size()), batch_context);
+    const auto active = std::span(rows).first(requests.size());
+    // A short cohort often ends up with a small verifier after the
+    // per-token confidence gate. Do not interrupt every row for a peer
+    // at EOS or an autoregressive timing probe in this context bin.
+    // PrepareDecode still clips each proposal to the request's own cap.
+    const bool use_ceiling = requests.size() >= 2 && requests.size() <= 4 &&
+        batch_context < 4096 &&
+        std::ranges::all_of(requests, [](const auto& r) {
+          return r.sampler->config().temperature == 0.0F &&
+                 !r.sampler->HasConstraint();
+        });
+    if (use_ceiling) {
+      std::uint32_t longest = 0;
+      for (const auto& row : active)
+        longest = std::max(longest, row.budget);
+      batch_drafts = std::min(longest, 5U);
+      for (const auto& row : active)
+        clipped_by_tail |= row.budget < *batch_drafts;
+    } else {
+      batch_drafts = policy.Choose(active, batch_context);
+    }
   }
   const auto cycle_start = std::chrono::steady_clock::now();
   std::vector<PendingDecode> pending(requests.size());
@@ -2265,6 +3205,39 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   }
   if (!DraftCatchUpBatch(catchup, error_msg, propose))
     return false;
+  {
+    std::vector<rocm::Executor::MtpHeadItem> dmtp_heads;
+    std::vector<std::size_t> dmtp_idx;
+    for (std::size_t i = 0; i < requests.size(); ++i) {
+      auto& p = pending[i];
+      if (!requests[i].session->session_->Cancelled() && p.dmtp &&
+          p.speculative && p.chain.size() == 1 && p.width >= 2) {
+        dmtp_heads.push_back(
+            {requests[i].session->session_.get(),
+             {.token = p.sampled ? nullptr : &p.draft,
+              .confidence = p.sampled ? nullptr : &p.draft_confidence,
+              .candidates = p.sampled ? &p.candidates : nullptr,
+              .draft_subset = p.draft_subset}});
+        dmtp_idx.push_back(i);
+      }
+    }
+    if (!dmtp_heads.empty()) {
+      if (!exec.MtpHeads(dmtp_heads, error_msg))
+        return false;
+      for (std::size_t i : dmtp_idx) {
+        auto& p = pending[i];
+        auto& session = *requests[i].session;
+        AppendDraft(p);
+        p.d2_top[0] = p.sampled ? p.proposals.back().probability
+                                : p.draft_confidence;
+        p.d2_drafts = 1;
+        if ((requests[i].stop_at_eos && session.model_->IsStopToken(p.draft)) ||
+            p.width <= 2) {
+          p.width = p.chain.size();
+        }
+      }
+    }
+  }
   D2ProposeBatch(requests, pending);
   // Each round shares predictor projections across ready sessions.
   // Attention state, proposal distributions and RNG streams stay private.
@@ -2274,7 +3247,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     for (std::size_t i = 0; i < requests.size(); ++i) {
       auto& p = pending[i];
       if (!requests[i].session->session_->Cancelled() && p.speculative &&
-          p.chain.size() < p.width) {
+          !p.d2 && p.chain.size() < p.width) {
         heads.push_back(
             {requests[i].session->session_.get(),
              {.token = p.sampled ? nullptr : &p.draft,
@@ -2290,7 +3263,7 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     for (std::size_t i = 0; i < requests.size(); ++i) {
       auto& p = pending[i];
       if (requests[i].session->session_->Cancelled() || !p.speculative ||
-          p.chain.size() >= p.width)
+          p.d2 || p.chain.size() >= p.width)
         continue;
       AppendDraft(p);
       auto& session = *requests[i].session;
@@ -2390,9 +3363,9 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   }
   const bool used_lookup =
       std::ranges::any_of(pending, [](const auto& p) { return p.lookup != 0; });
-  if (used_lookup)
+  if (used_lookup || clipped_by_tail)
     policy.SkipCycle();
-  if (!used_lookup && batch_drafts && items.size() == requests.size() &&
+  if (!used_lookup && !clipped_by_tail && batch_drafts && items.size() == requests.size() &&
       std::ranges::all_of(requests,
                           [](const auto& r) { return r.outcome->completed; })) {
     const auto ms = std::chrono::duration<float, std::milli>(
@@ -2432,6 +3405,7 @@ bool Session::EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
     try {
       if (!exec.SelectBatchLogits(i, 1, session.logits_.data(), &outcome.error))
         continue;
+      session.cached_frontier_.Clear();
       session.D2Commit(false, session.tokens_.size(), 1,
                        static_cast<std::uint32_t>(i));
       session.hidden_base_ = static_cast<std::uint32_t>(session.tokens_.size());

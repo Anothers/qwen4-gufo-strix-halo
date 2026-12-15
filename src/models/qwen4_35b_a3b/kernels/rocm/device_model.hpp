@@ -9,6 +9,9 @@
 #include <string>
 #include <vector>
 
+#include "src/models/qwen4_35b_a3b/kernels/rocm/loop_adapter.hpp"
+#include "src/models/qwen4_35b_a3b/kernels/rocm/lora_adapter.hpp"
+#include "src/models/qwen4_35b_a3b/kernels/rocm/pp_tiles.hpp"
 #include "src/models/qwen4_35b_a3b/primitives.hpp"
 #include "src/models/qwen4_35b_a3b/weights.hpp"
 
@@ -27,10 +30,21 @@ struct DeviceTensor {
   std::uint32_t rows{0};
   std::uint32_t experts{1};
   const void* format_state{nullptr};
+  void* q4k_data{nullptr};
+  void* f16_merged_data{nullptr};
+  const LoraBinding* lora{nullptr};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {
     return static_cast<const float*>(data);
+  }
+  [[nodiscard]] DeviceTensor AsQ4K() const noexcept {
+    DeviceTensor t = *this;
+    t.data = q4k_data;
+    t.type = core::GgmlType::kQ4_K;
+    t.q4k_data = nullptr;
+    t.f16_merged_data = nullptr;
+    return t;
   }
 };
 
@@ -109,6 +123,7 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 class DeviceModel {
 public:
   ~DeviceModel();
+  const pp::Index& panels() const noexcept { return panels_; }
   DeviceModel(const DeviceModel&) = delete;
   DeviceModel& operator=(const DeviceModel&) = delete;
 
@@ -130,6 +145,7 @@ public:
   /// executor projects every head row through (output() then holds its Q8_0
   /// re-encoding for the draft tables); empty otherwise.
   const DeviceTensor& output_q6k() const noexcept { return output_q6k_; }
+  const DeviceTensor& output_q4k() const noexcept { return output_q4k_; }
   /// The leading output() rows the MTP draft head scores (see
   /// draft_vocab.hpp): a Q4_K copy of a Q8_0 head, else those rows in
   /// place; empty when the draft projects the full vocabulary.
@@ -141,7 +157,8 @@ public:
     const void* codes{nullptr};
     const void* scales{nullptr};
     const float* row_scales{nullptr};
-    std::uint32_t* counters{nullptr};
+    std::uint32_t* counters{nullptr};  // 16 uint32_t: [0..7] max_words, [8..15] exited
+    std::uint32_t rows{0};
   };
   const DraftSketch& draft_sketch() const noexcept { return draft_sketch_; }
   /// Special tokens above the prefix: the first rows of each session's
@@ -176,6 +193,19 @@ public:
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
+  [[nodiscard]] const LoopAdapter* loop_adapter() const noexcept {
+    return loop_adapter_.get();
+  }
+  [[nodiscard]] const LoraAdapter* lora_adapter() const noexcept {
+    return lora_adapter_.get();
+  }
+  [[nodiscard]] bool AttachLoraAdapter(const std::string& path, float scale,
+                                       std::string* error_msg);
+  [[nodiscard]] bool AttachLoopAdapter(
+      const std::string& path, std::uint32_t num_passes, float loop_cd_omega,
+      float loop_cd_outlier_thresh, int echolock_mode, float echolock_tau_sr,
+      float echolock_tau_cos, int echolock_burst_lock,
+      std::string* error_msg);
   const DeviceLayer& mtp() const noexcept { return mtp_; }
   [[nodiscard]] std::size_t resident_bytes() const noexcept { return bytes_; }
   /// Widest K among the BF16/F16 matrices (activation staging for hipBLAS).
@@ -201,6 +231,7 @@ private:
   DeviceTensor token_embd_;
   DeviceTensor output_;
   DeviceTensor output_q6k_;
+  DeviceTensor output_q4k_;
   std::size_t output_bytes_{0};
   DeviceTensor draft_output_;
   DraftSketch draft_sketch_;
@@ -209,12 +240,15 @@ private:
   std::vector<std::int32_t> draft_specials_;
   DeviceMixer hc_head_;
   std::vector<DeviceLayer> layers_;
+  std::unique_ptr<LoopAdapter> loop_adapter_;
+  std::unique_ptr<LoraAdapter> lora_adapter_;
   DeviceLayer mtp_;
   bool has_mtp_{false};
   std::vector<void*> allocations_;
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};
+  pp::Index panels_;
 };
 
 }  // namespace gufo::models::qwen4_35b_a3b::rocm

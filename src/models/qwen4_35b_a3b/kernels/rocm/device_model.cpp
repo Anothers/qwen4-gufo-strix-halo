@@ -1,5 +1,7 @@
 #include "src/models/qwen4_35b_a3b/kernels/rocm/device_model.hpp"
 
+#include <cstdlib>
+#include <string_view>
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -48,6 +50,7 @@ struct Uploaded {
   DeviceTensor token_embd;
   DeviceTensor output;
   DeviceTensor output_q6k;
+  DeviceTensor output_q4k;
   DeviceMixer hc_head;
   std::vector<DeviceLayer> layers;
   DeviceLayer mtp;
@@ -199,9 +202,29 @@ struct Uploader {
       return CopyFormat(t, hint);
     // The dense and routed kernels do not decode Q6_K, nor the dense ones
     // Q5_K (the model file's MTP block); re-encode them as Q8_0.
-    if (t.type == core::GgmlType::kQ6_K ||
-        (t.type == core::GgmlType::kQ5_K && t.experts == 1))
-      return CopyAsQ8_0(t);
+    static const bool native_q4k_dense = [] {
+      const char* e = std::getenv("GUFO_NATIVE_Q4K_DENSE");
+      return e != nullptr && std::string_view(e) != "0";
+    }();
+    static const bool dual_q4k_decode = [] {
+      const char* e = std::getenv("GUFO_DUAL_Q4K_DECODE");
+      return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    if (t.experts == 1) {
+      if (t.type == core::GgmlType::kQ4_K && native_q4k_dense && t.cols % 256 == 0)
+        return Copy(t);
+      if (t.type == core::GgmlType::kQ4_K && dual_q4k_decode && t.cols % 256 == 0) {
+        DeviceTensor d = CopyAsQ8_0(t);
+        if (ok) {
+          const DeviceTensor q4 = Copy(t);
+          if (ok) d.q4k_data = q4.data;
+        }
+        return d;
+      }
+      if (t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ5_K ||
+          t.type == core::GgmlType::kQ4_K)
+        return CopyAsQ8_0(t);
+    }
     return Copy(t);
   }
 
@@ -233,7 +256,8 @@ struct Uploader {
     d.cols = static_cast<std::uint32_t>(t.cols);
     d.rows = static_cast<std::uint32_t>(t.rows);
     d.experts = static_cast<std::uint32_t>(t.experts);
-    if (t.type == core::GgmlType::kBF16 || t.type == core::GgmlType::kF16) {
+    if (t.type == core::GgmlType::kBF16 || t.type == core::GgmlType::kF16 ||
+        (t.type == core::GgmlType::kQ4_K && t.experts == 1)) {
       max_half_cols = std::max<std::size_t>(max_half_cols, t.cols);
     }
     if (t.type == core::GgmlType::kQ8_0 && t.experts == 1) {
@@ -252,7 +276,7 @@ struct Uploader {
       return {};
     }
     // The model file's MTP block: Q5_K rows dequantized on the host.
-    if (t.type == core::GgmlType::kQ5_K)
+    if (t.type == core::GgmlType::kQ4_K || t.type == core::GgmlType::kQ5_K)
       return UploadWidened(t);
     switch (HcInjectUploadFor(t.type)) {
       case HcInjectUpload::kCopy:
@@ -306,7 +330,7 @@ struct Uploader {
       return {};
     }
     if (t.type != core::GgmlType::kIQ4_NL && t.type != core::GgmlType::kQ6_K &&
-        t.type != core::GgmlType::kQ5_K) {
+        t.type != core::GgmlType::kQ5_K && t.type != core::GgmlType::kQ4_K) {
       return Copy(t);
     }
     constexpr std::size_t kBlock = 32;
@@ -350,7 +374,9 @@ struct Uploader {
           }
           continue;
         }
-        if (t.type == core::GgmlType::kQ5_K) {
+        if (t.type == core::GgmlType::kQ4_K) {
+          quant::DequantizeQ4_K(in, values.data(), t.cols);
+        } else if (t.type == core::GgmlType::kQ5_K) {
           quant::DequantizeQ5_K(in, values.data(), t.cols);
         } else {
           quant::DequantizeQ6_K(in, values.data(), t.cols);
@@ -421,6 +447,12 @@ struct Uploader {
       for (std::size_t i = 0; i < count; ++i) {
         host[i] = static_cast<float>(half[i]);
       }
+    } else if (t.type == core::GgmlType::kQ4_K) {
+      const auto* src = static_cast<const std::uint8_t*>(t.data);
+      for (std::size_t r = 0; r < t.rows * t.experts; ++r) {
+        quant::DequantizeQ4_K(src + r * t.RowBytes(), host.data() + r * t.cols,
+                              t.cols);
+      }
     } else if (t.type == core::GgmlType::kQ5_K) {
       const auto* src = static_cast<const std::uint8_t*>(t.data);
       for (std::size_t r = 0; r < t.rows * t.experts; ++r) {
@@ -452,7 +484,7 @@ struct Uploader {
     if (t.empty() || !ok || RejectFormat(t))
       return;
     // A Q5_K block (the model file's own) is re-encoded as Q8_0 first.
-    const bool reencode = t.type == core::GgmlType::kQ5_K;
+    const bool reencode = t.type == core::GgmlType::kQ4_K || t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K;
     const auto combined = reencode ? CopyAsQ8_0(t) : Copy(t);
     if (!ok || (!Measuring() && !stager.Finish(error))) {
       Fail("MTP projection upload failed");
@@ -508,29 +540,56 @@ struct Uploader {
     }
     std::size_t rows = 0;
     std::size_t size = 0;
+    static const bool native_q4k_stack = [] {
+      const char* e = std::getenv("GUFO_NATIVE_Q4K_DENSE");
+      return e != nullptr && std::string_view(e) != "0";
+    }();
+    static const bool dual_q4k_stack = [] {
+      const char* e = std::getenv("GUFO_DUAL_Q4K_DECODE");
+      return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
     const core::GgmlType type = (*parts.begin())->type;
     const bool widen = type == core::GgmlType::kBF16;
+    const bool keep_q4k = native_q4k_stack && type == core::GgmlType::kQ4_K && !expand_q8;
+    const bool reencode_q8 = !keep_q4k && !expand_q8 &&
+        (type == core::GgmlType::kQ4_K || type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K);
+    const bool shadow_q4k = reencode_q8 && dual_q4k_stack &&
+        type == core::GgmlType::kQ4_K && ((*parts.begin())->cols % 256 == 0);
+    std::size_t q4_size = 0;
     for (const TensorRef* t : parts) {
       if (RejectFormat(*t))
         return d;
       if (t->empty() || t->type != type || t->cols != (*parts.begin())->cols ||
           (type != core::GgmlType::kF32 && type != core::GgmlType::kQ8_0 &&
-           !widen)) {
-        Fail("stacked upload needs F32, BF16 or Q8_0 tensors of one shape");
+           !widen && !keep_q4k && !reencode_q8)) {
+        Fail("stacked upload needs F32, BF16, Q8_0 or K-quant tensors of one shape");
         return d;
       }
       rows += t->rows;
-      size += widen ? t->rows * t->cols * sizeof(float) : t->SizeBytes();
+      size += widen ? t->rows * t->cols * sizeof(float)
+                    : reencode_q8 ? t->rows * (t->cols / 32) * 34
+                                  : t->SizeBytes();
+      if (shadow_q4k) q4_size += t->SizeBytes();
     }
     void* ptr = nullptr;
     if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
       Fail("stacked tensor allocation failed");
       return d;
     }
+    void* q4_ptr = nullptr;
+    if (shadow_q4k && Allocate(&q4_ptr, q4_size + kTailMargin) != hipSuccess) {
+      Fail("stacked Q4_K shadow allocation failed");
+      return d;
+    }
     if (!Measuring()) {
       allocations.push_back(ptr);
       bytes += size + kTailMargin;
+      if (shadow_q4k) {
+        allocations.push_back(q4_ptr);
+        bytes += q4_size + kTailMargin;
+      }
       std::size_t offset = 0;
+      std::size_t q4_offset = 0;
       for (const TensorRef* t : parts) {
         if (widen) {
           const std::size_t count = t->rows * t->cols;
@@ -546,6 +605,29 @@ struct Uploader {
           offset += count * sizeof(float);
           continue;
         }
+        if (reencode_q8) {
+          if (shadow_q4k) {
+            if (!Source(*t, t->SizeBytes(),
+                        static_cast<std::uint8_t*>(q4_ptr) + q4_offset)) {
+              Fail("upload failed for stacked Q4_K " + std::string(t->name));
+              return d;
+            }
+            q4_offset += t->SizeBytes();
+          }
+          const auto part_q8 = CopyAsQ8_0(*t);
+          if (!ok) return d;
+          const std::size_t part_bytes = t->rows * (t->cols / 32) * 34;
+          if (hipMemcpy(static_cast<std::uint8_t*>(ptr) + offset, part_q8.data,
+                        part_bytes, hipMemcpyDeviceToDevice) != hipSuccess) {
+            Fail("upload failed for stacked " + std::string(t->name));
+            return d;
+          }
+          std::erase(allocations, part_q8.data);
+          (void)hipFree(part_q8.data);
+          bytes -= part_bytes + kTailMargin;
+          offset += part_bytes;
+          continue;
+        }
         if (!Source(*t, t->SizeBytes(),
                     static_cast<std::uint8_t*>(ptr) + offset)) {
           Fail("upload failed for " + std::string(t->name));
@@ -554,17 +636,23 @@ struct Uploader {
         offset += t->SizeBytes();
       }
     }
-    if (type == core::GgmlType::kQ8_0 && !expand_q8) {
+    if ((type == core::GgmlType::kQ8_0 || keep_q4k || reencode_q8) && !expand_q8) {
       if (Measuring()) {
         return d;
       }
       (void)hipMemsetAsync(static_cast<std::uint8_t*>(ptr) + size, 0,
                            kTailMargin, nullptr);
+      if (shadow_q4k) {
+        (void)hipMemsetAsync(static_cast<std::uint8_t*>(q4_ptr) + q4_size, 0,
+                             kTailMargin, nullptr);
+        d.q4k_data = q4_ptr;
+      }
       d.data = ptr;
-      d.type = type;
+      d.type = reencode_q8 ? core::GgmlType::kQ8_0 : type;
       d.cols = static_cast<std::uint32_t>((*parts.begin())->cols);
       d.rows = static_cast<std::uint32_t>(rows);
-      max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
+      if (d.type == core::GgmlType::kQ8_0) max_q8_cols = std::max<std::size_t>(max_q8_cols, d.cols);
+      if (d.type == core::GgmlType::kQ4_K) max_half_cols = std::max<std::size_t>(max_half_cols, d.cols);
       return d;
     }
     void* f32 = ptr;
@@ -609,7 +697,7 @@ struct Uploader {
 
   DeviceMixer Mixer(const HcMixer& m) {
     const auto dense = [&](const TensorRef& t) {
-      return t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K
+      return t.type == core::GgmlType::kQ4_K || t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K
                  ? CopyAsQ8_0(t)
                  : Copy(t);
     };
@@ -624,9 +712,15 @@ struct Uploader {
     // Projections of one input are stacked into one Q8_0 GEMV where the
     // quantization allows; otherwise they stay separate.
     const auto stackable = [](std::initializer_list<const TensorRef*> parts) {
+      const auto first_type = (*parts.begin())->type;
+      if (first_type != core::GgmlType::kQ8_0 &&
+          first_type != core::GgmlType::kQ4_K &&
+          first_type != core::GgmlType::kQ5_K &&
+          first_type != core::GgmlType::kQ6_K)
+        return false;
       for (const TensorRef* t : parts) {
         if (t->empty() || t->format_state != nullptr ||
-            t->type != core::GgmlType::kQ8_0 ||
+            t->type != first_type ||
             t->cols != (*parts.begin())->cols) {
           return false;
         }
@@ -690,7 +784,12 @@ struct Uploader {
   Uploaded Model(const ModelWeights& w, const MtpWeights* mtp,
                  std::uint32_t trunk_shards) {
     Uploaded u;
-    u.token_embd = CopyAsQ8_0(w.token_embd);
+    const bool compact_emb =
+        pp::Enabled() && w.output.data != w.token_embd.data &&
+        w.token_embd.format_state == nullptr &&
+        w.token_embd.type == core::GgmlType::kIQ4_NL &&
+        w.token_embd.cols == 2048 && w.token_embd.rows == 248320;
+    u.token_embd = compact_emb ? Copy(w.token_embd) : CopyAsQ8_0(w.token_embd);
     const bool tied =
         w.output.format_state == nullptr && w.output.data == w.token_embd.data;
     u.output = tied                               ? u.token_embd
@@ -699,6 +798,10 @@ struct Uploader {
     if (!tied && w.output.format_state == nullptr &&
         w.output.type == core::GgmlType::kQ6_K) {
       u.output_q6k = Copy(w.output);
+    }
+    if (!tied && w.output.format_state == nullptr &&
+        w.output.type == core::GgmlType::kQ4_K) {
+      u.output_q4k = Copy(w.output);
     }
     u.hc_head = Mixer(w.hc_head);
     u.layers.reserve(w.layers.size());
@@ -717,6 +820,91 @@ struct Uploader {
 };
 
 }  // namespace
+
+bool DeviceModel::AttachLoraAdapter(const std::string& path, float scale,
+                                    std::string* error_msg) {
+  if (path.empty() || scale == 0.0f) return true;
+  auto ad = LoraAdapter::LoadGguf(path, scale, config_, layers_, error_msg);
+  if (!ad) return false;
+  bytes_ += ad->device_bytes + ad->f16_cache_bytes;
+  if (pp::Enabled() && ad->f16_cache_bytes && layers_.size() == 40 &&
+      config_.hidden_size == 2048 && config_.hc_count == 4 &&
+      config_.num_experts == 256 && config_.num_experts_used == 8 &&
+      config_.expert_ff == 512 && config_.SsmConvChannels() == 8192 &&
+      config_.SsmValueDim() == 4096 && config_.AttentionQDim() == 4096) {
+    pp::Index views;
+    const auto add = [&](void* w, int m, int k, pp::Role role) {
+      return w && views.emplace(w, pp::Weight{m, k, role}).second;
+    };
+    bool complete = true;
+    for (const auto& l : layers_) {
+      const auto& wi = l.linear ? l.ssm_in : l.attn_qkv;
+      const auto& wo = l.linear ? l.ssm_out : l.attn_out;
+      if (!wi.f16_merged_data || !wo.f16_merged_data || wi.cols != 2048 ||
+          wi.rows != (l.linear ? 12288u : 9216u) || wo.cols != 4096 ||
+          wo.rows != 2048) {
+        complete = false;
+        break;
+      }
+      if (l.linear) {
+        complete = complete &&
+                   add(wi.f16_merged_data, 8192, 2048, pp::Role::GdnInput) &&
+                   add(static_cast<__half*>(wi.f16_merged_data) + 8192 * 2048,
+                       4096, 2048, pp::Role::GdnGate);
+      } else {
+        complete = complete && add(wi.f16_merged_data, 9216, 2048,
+                                   pp::Role::AttentionInput);
+      }
+      complete =
+          complete && add(wo.f16_merged_data, 2048, 4096, pp::Role::Output);
+    }
+    if (complete && views.size() == 110) {
+      if (!pp::Pack(views, error_msg))
+        return false;
+      panels_ = std::move(views);
+      std::fprintf(stderr, "[PP_W5] packed %zu cached projection views\n",
+                   panels_.size());
+    }
+  }
+  lora_adapter_ = std::move(ad);
+  return true;
+}
+
+bool DeviceModel::AttachLoopAdapter(
+    const std::string& path, std::uint32_t num_passes, float loop_cd_omega,
+    float loop_cd_outlier_thresh, int echolock_mode, float echolock_tau_sr,
+    float echolock_tau_cos, int echolock_burst_lock,
+    std::string* error_msg) {
+  if (num_passes <= 1) return true;
+  if (config_.EffectiveBaseLayers() != 40 || layers_.size() != 40) {
+    if (error_msg) *error_msg = "Looped Qwen4 adapter requires 40-layer Qwen4-35B-A3B";
+    return false;
+  }
+  auto ad = LoopAdapter::Load(path, num_passes, loop_cd_omega,
+                              loop_cd_outlier_thresh, echolock_mode,
+                              echolock_tau_sr, echolock_tau_cos,
+                              echolock_burst_lock, error_msg);
+  if (!ad) return false;
+  std::vector<DeviceLayer> unrolled;
+  unrolled.reserve(40 + LoopAdapter::kCoreLen * (num_passes - 1));
+  for (std::uint32_t i = 0; i < LoopAdapter::kCoreStart; ++i) {
+    unrolled.push_back(layers_[i]);
+  }
+  for (std::uint32_t p = 0; p < num_passes; ++p) {
+    for (std::uint32_t i = LoopAdapter::kCoreStart; i < LoopAdapter::kCoreEnd; ++i) {
+      unrolled.push_back(layers_[i]);
+    }
+  }
+  for (std::uint32_t i = LoopAdapter::kCoreEnd; i < 40; ++i) {
+    unrolled.push_back(layers_[i]);
+  }
+  config_.base_num_layers = 40;
+  config_.num_layers = static_cast<std::uint32_t>(unrolled.size());
+  layers_ = std::move(unrolled);
+  bytes_ += ad->dev_bytes;
+  loop_adapter_ = std::move(ad);
+  return true;
+}
 
 DeviceModel::~DeviceModel() {
   for (void* p : allocations_) {
@@ -743,9 +931,14 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
         static_cast<std::uint32_t>(id) >= head.rows)
       return fail("draft special tokens must lie above the prefix");
   }
-  draft_output_ = head;
+  const bool has_native_q4k =
+      !output_q4k_.empty() && output_q4k_.type == core::GgmlType::kQ4_K &&
+      output_q4k_.format_state == nullptr && output_q4k_.rows == head.rows &&
+      output_q4k_.cols == head.cols && output_q4k_.cols % 256 == 0;
+  draft_output_ = has_native_q4k ? output_q4k_ : head;
   draft_output_.rows = prefix_rows;
-  if (head.type == core::GgmlType::kQ8_0 && head.cols % 256 == 0) {
+  if (!has_native_q4k && head.type == core::GgmlType::kQ8_0 &&
+      head.cols % 256 == 0) {
     // Drafts read a Q4_K copy of the Q8_0 prefix: the head is the larger
     // part of each draft step's weight traffic, and its proposals are
     // verified, so this changes acceptance only. Each row of the copy is
@@ -764,32 +957,44 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
       return fail("Q4_K draft head quantization failed");
     draft_output_.data = q4k;
     draft_output_.type = core::GgmlType::kQ4_K;
-    // Greedy drafts find their argmax candidates in a two-bit sketch of
-    // these rows and rescore only those (Executor::DraftLogits).
-    if (head.cols <= 3072) {
-      const std::size_t groups = std::size_t{prefix_rows} * (head.cols / 32);
-      void* sketch = nullptr;
-      const std::size_t sketch_bytes =
-          groups * (sizeof(DraftSketchGroup) + 1) +
-          std::size_t{prefix_rows} * sizeof(float) + 2 * sizeof(std::uint32_t);
-      if (hipMalloc(&sketch, sketch_bytes) != hipSuccess)
-        return fail("device allocation failed for the draft head sketch");
-      allocations_.push_back(sketch);
-      bytes_ += sketch_bytes;
-      auto* codes = static_cast<std::uint8_t*>(sketch);
-      auto* row_scales =
-          reinterpret_cast<float*>(codes + groups * sizeof(DraftSketchGroup));
-      auto* counters =
-          reinterpret_cast<std::uint32_t*>(row_scales + prefix_rows);
-      auto* scales = reinterpret_cast<std::uint8_t*>(counters + 2);
-      SketchQ4K(q4k, codes, scales, row_scales, prefix_rows, head.cols,
-                nullptr);
-      if (hipMemsetAsync(counters, 0, 2 * sizeof(std::uint32_t), nullptr) !=
-              hipSuccess ||
-          hipStreamSynchronize(nullptr) != hipSuccess)
-        return fail("draft head sketch failed");
-      draft_sketch_ = {codes, scales, row_scales, counters};
-    }
+  }
+  // Build a two-bit sketch of the Q4_K draft head (full vocabulary when native
+  // Q4_K output_q4k_ or Q4_K head is resident, else prefix_rows).
+  const char* sketch_env = std::getenv("GUFO_QWEN4_DRAFT_SKETCH");
+  const bool enable_sketch =
+      sketch_env == nullptr || std::string_view(sketch_env) != "0";
+  if (enable_sketch && draft_output_.type == core::GgmlType::kQ4_K &&
+      head.cols % 256 == 0 && head.cols <= 3072) {
+    const bool full_q4k = has_native_q4k || head.type == core::GgmlType::kQ4_K;
+    const std::uint32_t sketch_rows = full_q4k ? head.rows : prefix_rows;
+    const void* sketch_src =
+        has_native_q4k ? output_q4k_.data
+                       : (head.type == core::GgmlType::kQ4_K ? head.data
+                                                             : draft_output_.data);
+    const std::size_t groups = std::size_t{sketch_rows} * (head.cols / 32);
+    void* sketch = nullptr;
+    constexpr std::size_t kCounters = 16;  // 8 max_words + 8 exited
+    const std::size_t sketch_bytes =
+        groups * (sizeof(DraftSketchGroup) + 1) +
+        std::size_t{sketch_rows} * sizeof(float) +
+        kCounters * sizeof(std::uint32_t);
+    if (hipMalloc(&sketch, sketch_bytes) != hipSuccess)
+      return fail("device allocation failed for the draft head sketch");
+    allocations_.push_back(sketch);
+    bytes_ += sketch_bytes;
+    auto* codes = static_cast<std::uint8_t*>(sketch);
+    auto* row_scales =
+        reinterpret_cast<float*>(codes + groups * sizeof(DraftSketchGroup));
+    auto* counters =
+        reinterpret_cast<std::uint32_t*>(row_scales + sketch_rows);
+    auto* scales = reinterpret_cast<std::uint8_t*>(counters + kCounters);
+    SketchQ4K(sketch_src, codes, scales, row_scales, sketch_rows, head.cols,
+              nullptr);
+    if (hipMemsetAsync(counters, 0, kCounters * sizeof(std::uint32_t),
+                       nullptr) != hipSuccess ||
+        hipStreamSynchronize(nullptr) != hipSuccess)
+      return fail("draft head sketch failed");
+    draft_sketch_ = {codes, scales, row_scales, counters, sketch_rows};
   }
   draft_specials_ = std::move(specials);
   return true;
@@ -908,6 +1113,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   m->token_embd_ = uploaded.token_embd;
   m->output_ = uploaded.output;
   m->output_q6k_ = uploaded.output_q6k;
+  m->output_q4k_ = uploaded.output_q4k;
   // The head may be re-encoded at upload (CopyAsQ8_0); count device bytes.
   m->output_bytes_ = uploaded.output.type == w.output.type
                          ? w.output.SizeBytes()

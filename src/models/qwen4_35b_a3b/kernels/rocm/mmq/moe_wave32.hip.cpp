@@ -44,8 +44,8 @@ static __device__ __forceinline__ float dot_q4k_preloaded(
     const int v1i = (v1 >> (4 * i)) & 0x0F0F0F0F;
     const int dot1 = ggml_hip_dp4a(v1i, u[2 * i + 1],
                                    ggml_hip_dp4a(v0i, u[2 * i + 0], 0));
-    sumf_d += d8[i] * (dot1 * sc[i]);
-    sumf_m += d8[i] * (dot2[i] * m[i]);
+    sumf_d += d8[i] * __mul24(dot1, static_cast<int>(sc[i]));
+    sumf_m += d8[i] * __mul24(dot2[i], static_cast<int>(m[i]));
   }
   const float2 dm4f = __half22float2(bq4_K->dm);
   return dm4f.x * sumf_d - dm4f.y * sumf_m;
@@ -64,8 +64,8 @@ static __device__ __forceinline__ float dot_q4k_frag_preloaded(
     const int v1i = (frag.v[1] >> (4 * i)) & 0x0F0F0F0F;
     const int dot1 = ggml_hip_dp4a(v1i, u[2 * i + 1],
                                    ggml_hip_dp4a(v0i, u[2 * i + 0], 0));
-    sumf_d += d8[i] * (dot1 * sc[i]);
-    sumf_m += d8[i] * (dot2[i] * m[i]);
+    sumf_d += d8[i] * __mul24(dot1, static_cast<int>(sc[i]));
+    sumf_m += d8[i] * __mul24(dot2[i], static_cast<int>(m[i]));
   }
   const float2 dm4f = __half22float2(frag.dm);
   return dm4f.x * sumf_d - dm4f.y * sumf_m;
@@ -163,42 +163,44 @@ __launch_bounds__(32) static __global__ void mul_mat_vec_moe_batch_split_multi_w
   constexpr int vdr = VDR_Q4_K_Q8_1_MMVQ;
   constexpr int blocks_per_iter = vdr * 32 / qi;
   const int lane = threadIdx.x;
-  const int row = blockIdx.x;
-  const int blocks_per_row = k / qk;
+  const int row = __builtin_amdgcn_readfirstlane(blockIdx.x);
+  const int blocks_per_row = __builtin_amdgcn_readfirstlane(k / qk);
   const int kqs = vdr * (lane % (qi / vdr));
-  for (int anchor = blockIdx.y; anchor < count; anchor += gridDim.y) {
+  for (int anchor = __builtin_amdgcn_readfirstlane(blockIdx.y);
+       anchor < __builtin_amdgcn_readfirstlane(count);
+       anchor = __builtin_amdgcn_readfirstlane(anchor + gridDim.y)) {
     const auto& group = groups[anchor];
-    const int expert = group.expert;
+    const int expert = __builtin_amdgcn_readfirstlane(group.expert);
     if (expert < 0) {
       if (expert == -2 && lane == 0)
         output[group.anchor * rows + row] = 0.0f;
       continue;
     }
-    int tok[tokens];
-    uint32_t slots[tokens];
     int ntok = 0;
 #pragma unroll
     for (int t = 0; t < tokens; ++t) {
-      tok[t] = group.token[t];
-      slots[t] = group.slots[t];
-      if (slots[t] != 0)
+      if (__builtin_amdgcn_readfirstlane(group.slots[t]) != 0u)
         ++ntok;
     }
+    ntok = __builtin_amdgcn_readfirstlane(ntok);
+    const int row_blk_base =
+        __builtin_amdgcn_readfirstlane((expert * rows + row) * blocks_per_row);
     float sum_g[tokens] = {};
     float sum_u[tokens] = {};
     for (int kb = lane / (qi / vdr); kb < blocks_per_row;
          kb += blocks_per_iter) {
-      const int blk = (expert * rows + row) * blocks_per_row + kb;
+      const int blk = row_blk_base + kb;
       const Q4MoeFragment wg(gate, blk, kqs);
       const Q4MoeFragment wu(up, blk, kqs);
 #pragma unroll
       for (int t = 0; t < tokens; ++t) {
         if (t >= ntok)
           break;
+        const int tok_t = __builtin_amdgcn_readfirstlane(group.token[t]);
         int u[4];
         float d8[2];
         int dot2[2];
-        load_q8_pair(input + tok[t] * input_stride + kb * (qk / QK8_1), kqs, u,
+        load_q8_pair(input + tok_t * input_stride + kb * (qk / QK8_1), kqs, u,
                      d8, dot2);
         sum_g[t] += dot_q4k_frag_preloaded(wg, u, d8, dot2);
         sum_u[t] += dot_q4k_frag_preloaded(wu, u, d8, dot2);
@@ -214,15 +216,143 @@ __launch_bounds__(32) static __global__ void mul_mat_vec_moe_batch_split_multi_w
         const float g = isfinite(rg) ? rg : 0.0f;
         const float u = isfinite(ru) ? ru : 0.0f;
         const float val = (g * (1.0f / (1.0f + __expf(-g)))) * u;
-        uint32_t bits = slots[t];
+        const int tok_t = group.token[t];
+        uint32_t bits = group.slots[t];
         while (bits) {
           const int slot = __ffs(static_cast<int>(bits)) - 1;
-          output[(tok[t] * experts_used + slot) * rows + row] = val;
+          output[(tok_t * experts_used + slot) * rows + row] = val;
           bits &= bits - 1;
         }
       }
     }
   }
+}
+
+// Process two distinct output rows in a wave for one expert. Their
+// activation inputs, including both halves of the Q8 correction, coincide.
+template<int R, int U>
+__global__ __launch_bounds__(32) void expert_grouped_decode(
+    const void* __restrict__ gate, const void* __restrict__ up,
+    const block_q8_1* __restrict__ x, const int* __restrict__ storage,
+    float* __restrict__ out) {
+  const int lane=threadIdx.x, row=blockIdx.x*R, kqs=(lane&15)*2;
+  const int count=storage[0];
+  if (blockIdx.y>=count) return;
+  const auto* group = reinterpret_cast<const MoeBatchGroup*>(storage+2);
+  for (int a=blockIdx.y; a<count; a+=gridDim.y) {
+    const auto& g=group[a];
+    const int e=__builtin_amdgcn_readfirstlane(g.expert);
+    if (e<0) {
+      if (e==-2 && lane<R) out[g.anchor*512+row+lane]=0;
+      continue;
+    }
+    // Compute in chunks to bound the live register set. Most groups
+    // have two or three tokens.
+    for (int base=0;base<8;base+=U) {
+      if (!__builtin_amdgcn_readfirstlane(g.slots[base])) break;
+      float lo[U][R]={}, hi[U][R]={};
+#pragma unroll 1
+      for (int kb=lane/16;kb<8;kb+=2) {
+        const auto index=(e*512+row)*8+kb;
+        const Q4MoeFragment g0(gate,index,kqs), u0(up,index,kqs);
+        const Q4MoeFragment g1(gate,index+(R-1)*8,kqs), u1(up,index+(R-1)*8,kqs);
+#pragma unroll
+        for(int t=0;t<U;++t){
+          if(!__builtin_amdgcn_readfirstlane(g.slots[base+t]))break;
+          const int tok=__builtin_amdgcn_readfirstlane(g.token[base+t]);
+          int v[4],bias[2];float d[2];
+          load_q8_pair(x+tok*64+kb*8,kqs,v,d,bias);
+          lo[t][0]+=dot_q4k_frag_preloaded(g0,v,d,bias);
+          hi[t][0]+=dot_q4k_frag_preloaded(u0,v,d,bias);
+          if constexpr(R==2) {
+            lo[t][1]+=dot_q4k_frag_preloaded(g1,v,d,bias);
+            hi[t][1]+=dot_q4k_frag_preloaded(u1,v,d,bias);
+          }
+        }
+      }
+#pragma unroll
+      for (int t=0;t<U;++t) {
+        const int tok=base+t;
+        uint32_t bits=g.slots[tok];
+        if (!bits) break;
+#pragma unroll
+        for(int r=0;r<R;++r){
+          const float xg=warp_reduce_sum<32>(lo[t][r]);
+          const float xu=warp_reduce_sum<32>(hi[t][r]);
+          if(lane==0) {
+            const float gate_val=isfinite(xg)?xg:0.f;
+            const float up_val=isfinite(xu)?xu:0.f;
+            const float v=(gate_val*(1.f/(1.f+__expf(-gate_val))))*up_val;
+            for (auto mask=bits;mask;mask&=mask-1) {
+              const int slot=g.token[tok]*8+__ffs(int(mask))-1;
+              out[slot*512+row+r]=v;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// One expert, exactly one valid slot. A CTA's waves stream adjacent rows
+// from the same two weight matrices, reading one input block per K pair.
+// lane/16 and the K loop retain the original reduction order.
+template<int R,int W,int U>
+__global__ __launch_bounds__(32*W) void single_route_q4(
+    const void* __restrict__ gate, const void* __restrict__ up,
+    const block_q8_1* __restrict__ x, const int* __restrict__ storage,
+    float* __restrict__ out, int n) {
+  const unsigned lane=threadIdx.x&31;
+  const unsigned count=storage[1];
+  if(blockIdx.y>=count)return;
+  const auto* groups=reinterpret_cast<const MoeBatchGroup*>(storage+2)+n;
+  const auto& g=groups[blockIdx.y];
+  const int e=__builtin_amdgcn_readfirstlane(g.expert);
+  const int tok=__builtin_amdgcn_readfirstlane(g.token[0]);
+  const int slot=__builtin_amdgcn_readfirstlane(g.anchor);
+  const int row=(blockIdx.x*W+threadIdx.x/32)*R;
+  const int kqs=(lane&15)*2;
+  float a[R]={},b[R]={};
+#pragma unroll U
+  for(int i=0;i<4;++i) {
+    const int kb=2*i+lane/16;
+    int d[4],bias[2];float scales[2];
+    load_q8_pair(x+tok*64+kb*8,kqs,d,scales,bias);
+#pragma unroll
+    for(int j=0;j<R;++j){
+      const int idx=(e*512+row+j)*8+kb;
+      a[j]+=dot_q4k_preloaded(gate,idx,kqs,d,scales,bias);
+      b[j]+=dot_q4k_preloaded(up,idx,kqs,d,scales,bias);
+    }
+  }
+#pragma unroll
+  for(int j=0;j<R;++j){
+    const float z=warp_reduce_sum<32>(a[j]);
+    const float h=warp_reduce_sum<32>(b[j]);
+    if(lane==j){
+      const float gv=isfinite(z)?z:0.0f, uv=isfinite(h)?h:0.0f;
+      out[slot*512+row+j]=(gv*(1.0f/(1.0f+__expf(-gv))))*uv;
+    }
+  }
+}
+
+extern "C" void q4_decode_multi(const void* gate, const void* up,
+                                       const block_q8_1* input,
+                                       const int32_t* storage, float* output,
+                                       int k, int rows, int tokens,
+                                       int experts_used, int input_stride,
+                                       hipStream_t stream) {
+  const int total_slots = tokens * experts_used;
+  const int multi_y = min(64, max(1, total_slots / 2));
+  const int single_y = min(256, total_slots);
+  expert_grouped_decode<2, 8><<<dim3(rows/2, multi_y), 32, 0, stream>>>(
+      gate, up, input, storage, output);
+  // group_once_256 stores one original flat slot in g.anchor for each
+  // singleton list entry. The 256-expert plan never puts a masked slot
+  // on this list. Both weight rows use exactly the same Q8 activation.
+  single_route_q4<2, 2, 1>
+      <<<dim3(rows / 4, single_y), 64, 0, stream>>>(
+          gate, up, input, storage, output, total_slots);
 }
 
 void mul_mat_vec_moe_batch_wave32_split(const void* gate, const void* up,

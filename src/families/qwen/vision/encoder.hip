@@ -8,7 +8,9 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <list>
 #include <mutex>
 #include <stdexcept>
 #include <tuple>
@@ -404,6 +406,26 @@ struct Encoder::Impl {
   hipblasHandle_t blas{nullptr};
   std::unique_ptr<gufo::hip::HipblasLtGemm> lt;
   bool uploaded{false};
+  struct EmbedCacheEntry {
+    std::string key;
+    std::shared_ptr<const Embedding> embedding;
+    std::size_t bytes{0};
+  };
+  std::mutex encode_mutex;
+  std::mutex cache_mutex;
+  std::list<EmbedCacheEntry> embed_lru;
+  std::unordered_map<std::string, std::list<EmbedCacheEntry>::iterator> embed_map;
+  std::size_t embed_cache_bytes{0};
+  std::size_t embed_cache_cap_bytes{[] {
+    const char* v = std::getenv("GUFO_VISION_EMBED_CACHE_MIB");
+    if (v == nullptr || v[0] == '\0')
+      return std::size_t{256} * 1024 * 1024;
+    char* end = nullptr;
+    const unsigned long mib = std::strtoul(v, &end, 10);
+    if (end == v)
+      return std::size_t{256} * 1024 * 1024;
+    return std::size_t{mib} * 1024 * 1024;
+  }()};
 
   Impl(const std::filesystem::path& path, std::uint32_t width)
       : output_width(width) {
@@ -515,6 +537,12 @@ struct Encoder::Impl {
   ~Impl() {
     if (stream != nullptr)
       (void)hipStreamSynchronize(stream);
+    {
+      std::lock_guard lock(cache_mutex);
+      embed_map.clear();
+      embed_lru.clear();
+      embed_cache_bytes = 0;
+    }
     lt.reset();
     weights.clear();
     if (blas != nullptr)
@@ -624,6 +652,7 @@ std::size_t Encoder::ResidentBytes() const noexcept {
   return impl_->resident_bytes.load();
 }
 void Encoder::Upload() {
+  std::lock_guard lock(impl_->encode_mutex);
   impl_->Upload();
 }
 Encoder::Embedding::~Embedding() {
@@ -644,6 +673,33 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
       std::uint64_t{image.width} * image.height > 16777216 ||
       image.pixels.size() != std::size_t{image.width} * image.height * 3) {
     throw std::invalid_argument("vision encoder requires a resized RGB32 grid");
+  }
+  const bool use_cache = !observer && impl_->embed_cache_cap_bytes > 0;
+  std::string cache_key;
+  const auto lookup_cache = [&]() -> std::shared_ptr<const Embedding> {
+    std::lock_guard lock(impl_->cache_mutex);
+    const auto it = impl_->embed_map.find(cache_key);
+    if (it == impl_->embed_map.end())
+      return {};
+    impl_->embed_lru.splice(impl_->embed_lru.begin(), impl_->embed_lru,
+                            it->second);
+    return it->second->embedding;
+  };
+  if (use_cache) {
+    crypto::Sha256Hasher hasher;
+    const std::uint32_t dims[2] = {image.width, image.height};
+    hasher.Update(std::span(reinterpret_cast<const std::uint8_t*>(dims),
+                            sizeof(dims)));
+    hasher.Update(std::span(image.pixels.data(), image.pixels.size()));
+    cache_key = hasher.FinishHex();
+    if (auto cached = lookup_cache())
+      return cached;
+  }
+  std::lock_guard encode_lock(impl_->encode_mutex);
+  check_cancelled();
+  if (use_cache) {
+    if (auto cached = lookup_cache())
+      return cached;
   }
   impl_->Upload();
   const auto stream = impl_->stream;
@@ -751,6 +807,31 @@ std::shared_ptr<const Encoder::Embedding> Encoder::Encode(
   check_cancelled();
   observe("embedding", embedding->data_,
           std::size_t{merged} * embedding->width_);
+  if (use_cache) {
+    const std::size_t entry_bytes =
+        std::size_t{merged} * embedding->width_ * sizeof(float);
+    if (entry_bytes <= impl_->embed_cache_cap_bytes) {
+      std::lock_guard lock(impl_->cache_mutex);
+      const auto existing = impl_->embed_map.find(cache_key);
+      if (existing != impl_->embed_map.end()) {
+        impl_->embed_lru.splice(impl_->embed_lru.begin(), impl_->embed_lru,
+                                existing->second);
+      } else {
+        while (!impl_->embed_lru.empty() &&
+               impl_->embed_cache_bytes + entry_bytes >
+                   impl_->embed_cache_cap_bytes) {
+          const auto& victim = impl_->embed_lru.back();
+          impl_->embed_cache_bytes -= victim.bytes;
+          impl_->embed_map.erase(victim.key);
+          impl_->embed_lru.pop_back();
+        }
+        impl_->embed_lru.push_front(
+            Impl::EmbedCacheEntry{cache_key, embedding, entry_bytes});
+        impl_->embed_map.emplace(cache_key, impl_->embed_lru.begin());
+        impl_->embed_cache_bytes += entry_bytes;
+      }
+    }
+  }
   return embedding;
 }
 

@@ -18,7 +18,7 @@ struct MoeBatchGroup {
 
 // Tuned routed-vector batch limits for gfx1151.
 constexpr __host__ __device__ int mmvq_moe_max_batch(ggml_type type) {
-    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? 4 : 8;
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ? 4 : 8;
 }
 
 void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
@@ -35,6 +35,14 @@ void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
                                      const block_q8_1* input, float* output,
                                      uint32_t* counters, int k, int rows,
                                      float margin, hipStream_t stream);
+
+void mul_mat_vec_q4k_sketch_batch_dispatch(const void* codes, const void* scales,
+                                           const float* row_scales,
+                                           const void* weights,
+                                           const block_q8_1* input, float* output,
+                                           uint32_t* counters, int k, int rows,
+                                           int tokens, int input_stride,
+                                           float margin, hipStream_t stream);
 
 void mul_mat_vec_q4k_dense_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,

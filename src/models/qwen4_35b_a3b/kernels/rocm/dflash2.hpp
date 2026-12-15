@@ -10,8 +10,8 @@
 
 namespace gufo::models::qwen4_35b_a3b::d2 {
 
-inline constexpr int kEmbd = 2560, kQ = 4096, kKV = 1024, kHead = 128,
-                     kHeads = 32, kKvHeads = 8, kFf = 7680, kBlock = 8,
+inline constexpr int kEmbd = 2048, kQ = 2048, kKV = 256, kHead = 128,
+                     kHeads = 16, kKvHeads = 2, kFf = 6144, kBlock = 8,
                      kGroups = kEmbd / 16,   // 16 channels each
     kConvCoef = 2 * 2 * kGroups,             // [side][tap][group]
     kTopK = 16, kRank = 256, kFeatures = 5,  // target layers
@@ -124,6 +124,7 @@ inline int AttnSplits(int nkeys) {
 struct AttnBatch {
   AttnArgs a[8];
   int count;
+  bool causal = false;
 };
 void Attn(hipStream_t s, const AttnBatch& b);
 
@@ -166,7 +167,14 @@ struct SelectSeq {
   int* tokens;        // [7]
   float* conf;        // [7]
   unsigned* mass;     // [7][16] (greedy: the softmax masses)
+  int* out_ids = nullptr;        // K7: optional direct pinned write of [7][16] candidate ids
+  int* tree_meta = nullptr;      // UBTree v2.1: dedicated [7] packed (depth<<8)|parent_node
+  float* top_out = nullptr;      // UBTree v2.1: dedicated [7] pre-draw effective prob for unbiased width
+  const float* u_ptr = nullptr;  // K7: optional device/pinned pointer to [7] uniform draws
   int n;
+  int ubtree_max_br = 3;         // UBTree v2.1: max siblings per parent node
+  int ubtree_max_br_depth = 4;   // UBTree v2.1: max depth for branching
+  float ubtree_br_scale = 1.0f;  // UBTree v2.1: branching priority scale
   float temperature;  // 0: greedy
   float top_p;
   float min_p;
@@ -183,8 +191,9 @@ void Select(hipStream_t s, float cap, const SelectBatch& b);
 /// rows its draft rows [row0, row0 + rows) score beside the head's prefix.
 inline constexpr int kTableRows = 1024;
 struct TableSeq {
-  const int* ids;  // device [count]
+  const int* ids;        // device [count]
   int count, row0, rows;
+  const int* count_ptr;  // optional device pointer holding live count (<= count)
 };
 struct TableBatch {
   TableSeq seq[kMaxSelect];
@@ -226,6 +235,7 @@ void HcMean(hipStream_t s, const float* res, int row0, int n, _Float16* out,
 
 /// out[i][0..256) = row ids[i] of a [rows][256] K-quant matrix (ggml 12:
 /// Q4_K, 14: Q6_K; one superblock per row), F32.
+void PackQ8Tiles(hipStream_t s, const void* src, int rows, int k, void* dst);
 void DequantRows256(hipStream_t s, int type, const void* w, const int* ids,
                     int n, float* out);
 
@@ -235,5 +245,98 @@ void StoreRing(hipStream_t s, const _Float16* src, _Float16* ring, int cap,
 
 /// dst[i] = float(src[i]), i < n.
 void ToFloat(hipStream_t s, const _Float16* src, std::size_t n, float* dst);
+
+// ---- DMTP (Qwen4-35B-A3B 5-layer HC + 256-dim gated attn + 512 FFN) -------
+inline constexpr int kDmtpHc = 4;
+inline constexpr int kDmtpHcDim = kDmtpHc * kEmbd;    // 8192
+inline constexpr int kDmtpHcRank = 256;
+inline constexpr int kDmtpHead = 256;
+inline constexpr int kDmtpRotary = 64;                // partial_rotary_factor=0.25
+inline constexpr int kDmtpQ = kHeads * kDmtpHead;     // 4096
+inline constexpr int kDmtpKV = kKvHeads * kDmtpHead;  // 512
+inline constexpr int kDmtpFf = 512;
+inline constexpr int kDmtpTail = 6;                   // scored_query_slots = [1..6]
+
+/// Copies F32 mixed hidden states src[row0 + r][0..kEmbd) into
+/// out[r * ld + slot * kEmbd + c] as F16 (DMTP post_next_hc_mix features).
+void CopyF32ToF16Slot(hipStream_t s, const float* src, int row0, int n,
+                      _Float16* out, int ld, int slot);
+
+/// Per-session device pointers to MTP h_MTP [kEmbd] FP32 vectors.
+struct DmtpPtrBatch {
+  const float* ptr[kMaxSelect];
+  int count;
+};
+
+/// Standard RMSNorm (zero_centered_gamma=false) on each session's h_MTP [kEmbd]
+/// -> writes int8 activation KqOut for mtp_prefix.down [256, 2048].
+void DmtpPrefixRmsNorm(hipStream_t s, const DmtpPtrBatch& b, const float* w,
+                       float eps, const KqOut& q);
+
+/// Builds each session's 8-row DMTP input block:
+///   row 0 = token_embd[anchor[g]]
+///   row 1 = token_embd[t1[g]] + delta[g]
+///   row 2..7 = mask6[r - 2] (embeddings of consecutive masks 248281..248286)
+/// and broadcasts each row 4x into H [8 * sessions][kDmtpHcDim].
+void DmtpEmbedBroadcast(hipStream_t s, const void* token_embd,
+                        const int* anchor, const int* t1, const float* mask6,
+                        const float* delta, float* H, int sessions);
+
+/// Per-branch GemmaRMSNorm (group=kEmbd, w already +1 folded) on H [rows][8192]
+/// -> writes H_n [rows][8192] and KqOut for hc_down [256, 8192].
+void DmtpHcNorm(hipStream_t s, const float* H, const float* w, float* H_n,
+                int rows, float eps, const KqOut& q);
+
+/// Computes SiLU(low / 4.0f) on [rows][256] and writes KqOut for hc_up [8192, 256].
+void DmtpHcSiluDiv4(hipStream_t s, const float* low, int rows, const KqOut& q);
+
+/// Computes mixed[r][c] = 0.25f * sum_{b=0..3} sigmoid(up[r][b*2048+c]) * H_n[r][b*2048+c].
+void DmtpHcMixGate(hipStream_t s, const float* up, const float* H_n,
+                   float* out_f32, _Float16* out_f16, int rows,
+                   const KqOut& q = {});
+
+/// Fused DynConv(side=1) + optional clamp(-clip, clip) + 4-branch HC inject combine:
+///   inj[b] = 2 * sigmoid((H_n[r] . w_inj[b]) / 4)
+///   H[r, b, c] += inj[b] * clamp(DynConv1(y)[r, c], -clip, clip)
+void DmtpHcInjectCombine(hipStream_t s, const float* y, const float* coef,
+                         const float* base, const float* H_n,
+                         const float* w_inj, float* H, int rows, float clip);
+
+/// Per-head RMSNorm (head_dim=256, +1 pre-folded) + partial NeoX RoPE (64 dims)
+/// in place on Q [8*S][4096] and K [8*S][512].
+void DmtpQkNormRope256(hipStream_t s, float* q, float* k, const float* qnorm,
+                       const float* knorm, const int* pos, float theta,
+                       float eps, int sessions);
+
+/// Stores 5 layers of DMTP context K/V (head_dim=256, partial 64-dim NeoX RoPE).
+void DmtpKvStore5_256(hipStream_t s, const KvStore5Args& a);
+
+struct DmtpAttnArgs {
+  const float* q;     // [8][4096]
+  const float* k;     // [8][512]
+  const float* v;     // [8][512]
+  const float* gate;  // [8][4096] output_gate_proj pre-sigmoid (nullable)
+  const _Float16* kc;
+  const _Float16* vc;
+  int cap;
+  const int* pos;
+  int window;
+  int first;
+  float* ws;          // kHeads * kAttnSplits * 8 * (256 + 2)
+  _Float16* out16;    // [8][4096] (nullable)
+  int nsplits = 16;
+  KqOut kq;
+  int row0 = 0;
+};
+struct DmtpAttnBatch {
+  DmtpAttnArgs a[8];
+  int count;
+  bool causal = false;
+};
+void DmtpAttn256(hipStream_t s, const DmtpAttnBatch& b);
+
+/// SwiGLU over FFN width 512 -> optional F16 + KqOut for down_proj [2048, 512].
+void DmtpSwiglu512(hipStream_t s, const float* g, const float* u,
+                   _Float16* out16, int rows, const KqOut& q = {});
 
 }  // namespace gufo::models::qwen4_35b_a3b::d2

@@ -17,6 +17,9 @@
 /// pointers in their GGUF encoding.
 namespace gufo::models::qwen4_35b_a3b::rocm {
 
+// The exact representation emitted by the producing projection.
+enum class HcRow : std::uint8_t { F32, BF16, F16 };
+
 /// Stable per-prefix rollback addresses. Growing the depth does not move
 /// existing buffers or invalidate graphs captured for a smaller batch.
 struct RollbackRows {
@@ -34,7 +37,7 @@ constexpr std::size_t GdnRollbackRowFloats(std::uint32_t row,
 }
 /// Rollback inputs of every linear-attention layer (RestoreGdnLayers).
 struct GdnRestoreLayers {
-  static constexpr int kMax = 40;
+  static constexpr int kMax = 64;
   float* state[kMax]{};
   RollbackRows rows[kMax]{};
   float* conv[kMax]{};
@@ -70,7 +73,7 @@ struct GdnChainWords {
 };
 /// The chains of every linear-attention layer (ApplyGdnChains).
 struct GdnChainLayers {
-  static constexpr int kMax = 40;
+  static constexpr int kMax = 64;
   float* state[kMax]{};
   const float* ring[kMax]{};
   int count{0};
@@ -93,6 +96,7 @@ enum class WeightType : std::uint32_t {
   kQ8_0 = 8,
   kQ4_K = 12,
   kQ5_K = 13,
+  kIQ4_NL = 20,
   kBF16 = 30,
 };
 
@@ -236,12 +240,16 @@ bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                   std::uint32_t streams, float eps, hipStream_t stream,
                   float* defer_w = nullptr, float* inject_out = nullptr,
-                  const float* inject_w = nullptr);
+                  const float* inject_w = nullptr, bool bf16_res = false,
+                  HcRow block_half = HcRow::F32);
 /// Applies the residual update a deferring HcCombineF16 left out (four
 /// streams), with the same arithmetic.
 void HcApplyDeferred(float* res, const float* block_out, const float* w,
                      std::uint32_t n_tokens, std::uint32_t hidden,
-                     hipStream_t stream);
+                     hipStream_t stream, bool bf16_res = false,
+                     HcRow block_half = HcRow::F32);
+void WidenBf16ToF32(const std::uint16_t* src, float* dst, std::size_t count,
+                    hipStream_t stream);
 /// HcCombineF16 with the MoE epilogue fused in: the block output is
 /// MoeEpilogueVec4F16's result over `expert_out` ([tokens][used][hidden]
 /// F16 rows), `weights`, the gated shared expert; it is formed in
@@ -260,10 +268,13 @@ bool HcCombineMoeF16(
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
     std::uint32_t hidden, std::uint32_t streams, float eps, hipStream_t stream,
     const float* prior_out = nullptr, const float* prior_w = nullptr,
-    float* inject_out = nullptr, const float* inject_w = nullptr);
+    float* inject_out = nullptr, const float* inject_w = nullptr,
+    const std::int32_t* slot_to_pos = nullptr, HcRow shared_half = HcRow::F32,
+    bool bf16_res = false, HcRow prior_half = HcRow::F32);
 
 /// x[i] = silu(x[i] * scale), in place over `count` floats.
 void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream);
+void HcScaledSiluF16(__half* x, std::size_t count, hipStream_t stream);
 /// SiluScale over `rows` rows of `k` that also writes x's Q8_1 rows, each
 /// `k_padded` wide, to `x_q8` as q4n_mmq_quantize_q8_1 would (the padding
 /// blocks are left as they are). False, with nothing launched, unless k and
@@ -346,7 +357,8 @@ bool AttentionF16Gemm(const void* weights, const __half* input,
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
-                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream);
+                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
+                  __half* extra = nullptr);
 
 /// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.
@@ -357,7 +369,11 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
 /// by the wide SSM output projection (batch >= 1024, m=2560, k=6144).
 bool DenseF16Gemm(const void* w, const __half* x, float* out, std::size_t batch,
                   std::size_t m, std::size_t k, hipStream_t stream,
-                  std::size_t input_stride = 0);
+                  std::size_t input_stride = 0, bool out_half = false);
+/// Single-pass F16xF16->F32 WMMA router projection for m = 257 (256 experts + 1 shared gate).
+bool RouterF16Wmma(const __half* w, const __half* x, float* out,
+                   std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
+                   hipStream_t stream);
 /// BF16 weight rows [m][k] times BF16 activation rows [batch][k] with one
 /// F32 K16 chain per output, in K order for every token: a row's result does
 /// not depend on its position in the batch (BlasLt::Gemm). out is [batch][m].
@@ -392,7 +408,8 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
                      std::uint32_t channels, std::uint32_t kernel,
                      hipStream_t stream, PassCheckpoints checkpoints = {},
                      hipStream_t z_stream = nullptr,
-                     hipEvent_t z_start = nullptr);
+                     hipEvent_t z_start = nullptr,
+                     bool conv_half = false);
 
 /// Routed expert GEMMs. RoutedCompact sorts the (token, slot) assignments
 /// by expert into `rows_token`/`rows_slot` (RoutedCompactRows(slots,
@@ -418,6 +435,12 @@ void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
 /// `swiglu_gate`). Every tile height gives each row the same bits.
 /// Q4_K and Q5_K need k % 256 == 0, Q5_1 and Q8_0 k % 64 == 0; other types
 /// and tile widths return false.
+void RoutedCompactQ4K(const void* gate, const void* up, const void* down,
+                      const __half* x, const std::int32_t* tiles,
+                      std::uint32_t n_tiles, const std::int32_t* pad_bounds,
+                      const std::int32_t* tokens, const std::int32_t* slots,
+                      __half* mid, __half* out, hipStream_t stream,
+                      hipEvent_t split);
 bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const std::int32_t* tiles, std::uint32_t n_tiles,
                    std::uint32_t tile_rows, const std::int32_t* pad_bounds,
@@ -429,6 +452,11 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
 /// routing layout as RoutedF16Gemm, with 128 token rows per tile. The two
 /// projections share one launch and never materialize the gate output;
 /// every row equals the separate gate and up launches bit for bit.
+bool DenseQ4KF16Gemm(const void* w, const __half* x, float* out,
+                     std::uint32_t rows, std::size_t m, std::size_t k,
+                     const std::int32_t* tiles, std::int32_t* pad_bounds,
+                     const std::int32_t* iota, hipStream_t stream);
+
 bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
                         const __half* x, const std::int32_t* tiles,
                         std::uint32_t n_tiles, const std::int32_t* pad_bounds,
@@ -456,10 +484,20 @@ void PleGate(const float* key_n, const float* query_n, const float* value,
 /// `snapshots`, when populated, receives the history as it stands after
 /// each proper prefix: [n_tokens-1][hist][channels]. The full batch's
 /// history remains in `history`.
+struct TreeTopologyWords {
+  std::uint32_t active{0};
+  std::uint32_t parent_nib{0};
+  std::uint32_t depth_nib{0};
+  std::uint64_t anc_mask{0};
+};
+
 void PleConv(const float* in, const float* w, float* history,
              float* history_scratch, float* out, RollbackRows snapshots,
              std::uint32_t n_tokens, std::uint32_t channels,
-             std::uint32_t kernel, std::uint32_t dilation, hipStream_t stream);
+             std::uint32_t kernel, std::uint32_t dilation, hipStream_t stream,
+             const TreeTopologyWords* tree = nullptr,
+             float* tree_hist_save = nullptr,
+             float* tree_in_save = nullptr);
 
 /// res[t][c] += gated[t][c] + conv[t][c] over hc_dim channels.
 void PleInject(float* res, const float* gated, const float* conv,
@@ -508,6 +546,7 @@ struct GdnPending {
   /// state (GdnChainWords, device; `keep` is then zero).
   const GdnChainWords* chain{nullptr};
   float* ring{nullptr};  ///< [kGdnChainSlots][update row]
+  const TreeTopologyWords* tree{nullptr};
 };
 
 /// Gated DeltaNet over a chunk of tokens for one layer. Runs the causal
@@ -548,7 +587,10 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
                    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
                    hipEvent_t z_ready = nullptr, void* fused_state = nullptr,
-                   GdnAlphaBeta projection = {}, GdnPending pending = {});
+                   GdnAlphaBeta projection = {}, GdnPending pending = {},
+                   const __half* qkv_half = nullptr,
+                   const __half* z_half = nullptr, bool conv_half = false,
+                   bool* panel_output = nullptr);
 
 /// Bytes of the zeroed device state GatedDeltaNet's `fused_state` points to.
 /// With it, a pass of one to eight rows that keeps its convolution history
@@ -611,7 +653,19 @@ bool PrepareAttention(const float* packed, std::uint32_t stride,
                       std::uint32_t rotary_dim, const std::uint32_t* start_pos,
                       float theta, float eps, hipStream_t stream,
                       const qwen::vision::DeviceRope* rope = nullptr,
-                      bool prefill = false, const YarnRope& yarn = {});
+                      bool prefill = false, const YarnRope& yarn = {},
+                      const TreeTopologyWords* tree = nullptr);
+bool PrepareAttentionF16(const __half* packed, std::uint32_t stride,
+                         const float* q_gamma, const float* k_gamma, float* q,
+                         float* gate, __half* k_cache, __half* v_cache,
+                         std::uint32_t n_tokens, std::uint32_t heads,
+                         std::uint32_t kv_heads, std::uint32_t d,
+                         std::uint32_t rotary_dim,
+                         const std::uint32_t* start_pos, float theta, float eps,
+                         hipStream_t stream,
+                         const qwen::vision::DeviceRope* rope = nullptr,
+                         bool prefill = false, const YarnRope& yarn = {},
+                         const TreeTopologyWords* tree = nullptr);
 
 /// NEOX partial rotary on x [t][heads][d] at positions start_pos + t.
 /// Positions are read from device memory (`start_pos` points at the
@@ -622,7 +676,8 @@ void Rope(float* x, std::uint32_t n_tokens, std::uint32_t heads,
           std::uint32_t d, std::uint32_t rotary_dim,
           const std::uint32_t* start_pos, float theta, hipStream_t stream,
           const qwen::vision::DeviceRope* rope = nullptr,
-          const YarnRope& yarn = {});
+          const YarnRope& yarn = {},
+          const TreeTopologyWords* tree = nullptr);
 
 /// Stores f32 rows into the f16 cache at positions start_pos + t:
 /// cache[(start_pos + t)][row_dim].
@@ -698,7 +753,8 @@ void Attention(const float* q, const __half* k_cache, const __half* v_cache,
                std::uint32_t kv_heads, std::uint32_t d, std::uint32_t ratio,
                hipStream_t stream, std::uint32_t* lists = nullptr,
                std::uint32_t* counts = nullptr, std::uint32_t list_capacity = 0,
-               std::uint32_t dense_extent = 0);
+               std::uint32_t dense_extent = 0,
+               const TreeTopologyWords* tree = nullptr);
 
 /// Maximum visible sparse context for this WMMA geometry, or zero when the
 /// geometry is unsupported. Checkpoint planning uses the same dispatch limit.
@@ -729,7 +785,8 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t start_pos, std::uint32_t heads,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
-                         bool last_only = false);
+                         bool last_only = false, __half* out_half = nullptr,
+                         bool blocked = false);
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
@@ -766,6 +823,7 @@ struct IndexerFusedArgs {
   const qwen::vision::DeviceRope* rope;
   YarnRope yarn;
   void* state;  ///< IndexerFusedStateBytes() of zeroed device memory
+  const TreeTopologyWords* tree{nullptr};
 };
 
 /// One launch for a sparse decode pass's indexer: the key and query
@@ -835,7 +893,7 @@ void ArgmaxConfidence(const float* logits, std::int32_t* row,
 // FP64, matching SamplerState; output values remain the original logits.
 struct GreedyPenaltyRows {
   const sampling::TokenPenalty* penalties;
-  std::uint32_t offsets[8]{};
+  std::uint32_t offsets[9]{};
 };
 struct PenaltyArgmaxCandidate {
   double value;
@@ -850,6 +908,13 @@ void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
 void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,
                             ArgmaxCandidate* out, std::uint32_t rows,
                             std::uint32_t vocab, hipStream_t stream);
+
+/// Single-graph vectorized FP32 argmax for up to 8 rows, writing directly
+/// into `out` (device or zero-copy mapped host memory). `partial` must hold
+/// at least `rows * 16` ArgmaxCandidate entries.
+void FastBatchedArgmaxGather(const float* logits, ArgmaxCandidate* partial,
+                             ArgmaxCandidate* out, std::uint32_t rows,
+                             std::uint32_t vocab, hipStream_t stream);
 
 /// Exact top-64 unpenalized tokens plus every penalized token, retaining
 /// original F32 logits. This union contains the target's complete top-k for
@@ -916,6 +981,62 @@ std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
                       std::uint32_t vocab, hipStream_t stream);
+
+/// Gather & dequantize VRAM-resident PLE n-gram rows (`IQ4_NL`, `Q8_0`, `BF16`)
+/// directly into device `out` ([num_rows, row_dim] F32). Graph-safe.
+void PleGather(const std::uint8_t* table, const std::uint32_t* rows,
+               float* out, std::uint32_t num_rows, std::uint32_t row_dim,
+               int type_kind, hipStream_t stream);
+
+
+/// Dequantize quantized rows (ggml_type: 8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K)
+/// into contiguous F16 [rows, cols].
+bool DequantRowsToF16(const void* src, int ggml_type, __half* dst,
+                      std::size_t rows, std::size_t cols, hipStream_t stream);
+
+/// Dequantize a chunk of experts [expert_start, expert_start + expert_count)
+/// from gate_src and up_src into interleaved [expert_count, 2*expert_ff, hidden] F16.
+bool DequantGateUpChunkToF16(const void* gate_src, const void* up_src,
+                             int ggml_type, __half* dst,
+                             std::uint32_t expert_start,
+                             std::uint32_t expert_count,
+                             std::uint32_t expert_ff, std::uint32_t hidden,
+                             hipStream_t stream);
+
+/// Exact (unpadded) MoE slot compaction + F16 token row gather into expert-sorted order.
+void MoeCompactExactAndGatherF16(
+    const std::int32_t* ids, const std::int32_t* offsets, std::int32_t* cursors,
+    std::int32_t* rows_token, std::int32_t* slot_to_pos, const __half* x_half,
+    __half* x_sorted, std::uint32_t n_tokens, std::uint32_t used,
+    std::uint32_t n_experts, std::uint32_t hidden, hipStream_t stream);
+
+/// Fused SwiGLU on interleaved [rows, 2*ff] F16 (gate|up) -> [rows, ff] F16.
+void SwigluInterleavedF16(const __half* gu, __half* out, std::uint32_t rows,
+                          std::uint32_t ff, hipStream_t stream);
+
+/// MoeEpilogueVec4F16 reading expert_out through slot_to_pos[t * k + s].
+void MoeEpilogueIndexedVec4F16(const __half* expert_out,
+                               const std::int32_t* slot_to_pos,
+                               const float* weights, const float* shared,
+                               const float* gate, std::uint32_t gate_stride,
+                               float* out, std::uint32_t n_tokens,
+                               std::uint32_t k, std::uint32_t dim,
+                               hipStream_t stream);
+
+/// Vectorized F16 -> F32 conversion.
+void WidenF16ToF32(const __half* src, float* dst, std::size_t count,
+                   hipStream_t stream);
+
+
+/// Reduce 4-head F16 indexer dot products [n_tokens * 4, live_blocks] with
+/// sum_h max(dot_h, 0) into scores [n_tokens, max_blocks], then mark top-k.
+void SelectReduceRelu4AndMark(const __half* raw_scores, std::uint32_t* mask,
+                              float* scores, std::uint32_t n_tokens,
+                              const std::uint32_t* start_pos,
+                              std::uint32_t first_token, std::uint32_t ratio,
+                              std::uint32_t budget, std::uint32_t mask_words,
+                              std::uint32_t max_blocks,
+                              std::uint32_t live_blocks, hipStream_t stream);
 
 }  // namespace gufo::models::qwen4_35b_a3b::rocm
 

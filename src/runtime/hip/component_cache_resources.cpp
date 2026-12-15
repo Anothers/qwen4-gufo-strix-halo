@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -20,6 +21,7 @@
 #include "src/runtime/hip/heap_placement.hpp"
 #include "src/runtime/hip/host_allocations.hpp"
 #include "src/runtime/hip/state_memory.hpp"
+#include "src/runtime/hip/snapshot_copy.hpp"
 #include "src/runtime/hip/transfer_pool.hpp"
 #include "src/runtime/mem/ledger.hpp"
 #include "src/runtime/mem/lendable.hpp"
@@ -27,6 +29,22 @@
 #include "src/runtime/mem/shared_rows.hpp"
 
 namespace gufo::hip {
+
+namespace {
+int ResolveRestoreStreamPriority() {
+  if (const char* env_prio = std::getenv("GUFO_RESTORE_STREAM_PRIORITY")) {
+    if (*env_prio != '\0') {
+      return std::atoi(env_prio);
+    }
+  }
+  if (const char* hw_queues = std::getenv("GPU_MAX_HW_QUEUES")) {
+    if (std::atoi(hw_queues) == 1) {
+      return 0;
+    }
+  }
+  return -1;
+}
+}  // namespace
 
 std::unique_ptr<cache::ComponentCacheResources>
 CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
@@ -45,7 +63,7 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
     // decode graph, as HIP pools them onto the executor's hardware queue
     // (2.2 GB took 2.6 s beside decode, 0.25 s inline). Inline restores keep
     // the copy kernel, faster alone (117-124 vs 54-65 GB/s).
-    hip::TransferPool restore{16, 2, -1, hip::DeviceCopyEngine()};
+    hip::TransferPool restore{16, 2, ResolveRestoreStreamPriority(), hip::DeviceCopyEngine()};
     // Disk persistence: its own stream, so writes never queue in front of a
     // restore or capture.
     hip::TransferPool background{8, 1};
@@ -83,6 +101,11 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
   result->adapter = std::move(adapter);
   auto backing =
       std::make_shared<Backing>(hooks.transfer_streams, hooks.transfer_leases);
+  hip::WarmupSnapshotCopy(nullptr);
+  if (auto lease = backing->restore.TryAcquire(false)) {
+    if (auto* ts = dynamic_cast<hip::TransferStream*>(lease.get()))
+      hip::WarmupSnapshotCopy(ts->Native());
+  }
   if (hooks.info)
     hooks.info(
         "schema=component-cache-v1 event=transfer_resources "

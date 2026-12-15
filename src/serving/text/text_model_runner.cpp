@@ -1,6 +1,8 @@
 #include "src/serving/text/text_model_runner.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <cassert>
 #include <charconv>
 #include <chrono>
@@ -607,7 +609,22 @@ struct TextRunnerPool::Request::Impl {
       // Acquire rejects the exact unaligned prompt checkpoint. Advancing this
       // target still captures the complete prompt for unchanged retries.
       if (count > prefill_offset && count < prompt.size()) {
-        count = std::max(Aligned(count), prefill_offset);
+        const auto aligned = std::max(Aligned(count), prefill_offset);
+        if (aligned > prefill_offset && aligned < prompt.size() && [&] {
+              const auto bytes = lease->CaptureBytes(aligned);
+              return bytes &&
+                     lease->TryReserveSnapshot(
+                         *bytes, aligned, retain_fallback,
+                         SnapshotPurpose::kContinuation,
+                         std::span<const TextRunnerToken>(prompt).first(
+                             aligned));
+            }()) {
+          count = aligned;
+        } else {
+          // A disabled or full cache must not split the prompt into a bogus
+          // tiny tail pass for a snapshot it cannot store.
+          count = prompt.size();
+        }
       } else if (const auto aligned = Aligned(count);
                  aligned > prefill_offset && aligned < count && [&] {
                    const auto bytes = lease->CaptureBytes(aligned);
@@ -802,9 +819,11 @@ struct TextRunnerPool::Request::Impl {
           snapshot_bytes, snapshot_tokens.size(),
           retain_fallback && (fallback_position == 0 ||
                               snapshot_tokens.size() == prompt.size()),
-          retain_fallback && snapshot_tokens.size() == prompt.size()
-              ? SnapshotPurpose::kRetry
-              : SnapshotPurpose::kContinuation,
+          (share_complete && snapshot_tokens.size() == prompt.size())
+              ? SnapshotPurpose::kBranchPoint
+              : (retain_fallback && snapshot_tokens.size() == prompt.size()
+                     ? SnapshotPurpose::kRetry
+                     : SnapshotPurpose::kContinuation),
           snapshot_tokens);
     } catch (...) {
       return;
@@ -992,6 +1011,7 @@ struct TextRunnerPool::Request::Impl {
   std::shared_ptr<const TextPromptContext> context;
   bool retain_fallback{false};
   bool overlap_snapshots{false};
+  bool share_complete{false};
   std::size_t fallback_position{0};
   /// TextRunnerCapabilities::prefill_alignment.
   std::size_t alignment{1};
@@ -1140,6 +1160,18 @@ std::size_t TextRunnerPool::Request::ShareCheckpoint(
   const auto capabilities = impl_->runner->Descriptor().capabilities;
   if (!capabilities.incremental_prefill || !capabilities.prefix_reuse)
     return 0;
+  static const bool publish_identical = [] {
+    const auto* flag = std::getenv("GUFO_SHARE_COMPLETE");
+    return flag && std::string_view(flag) == "1";
+  }();
+  if (publish_identical && impl_->overlap_snapshots &&
+      common_tokens >= kSharedPrefixMinTokens &&
+      common_tokens == impl_->prompt.size() &&
+      (impl_->prefill_offset == 0 ||
+       impl_->prefill_offset == impl_->lease->cached_tokens())) {
+    impl_->share_complete = true;
+    return common_tokens;
+  }
   // The complete prompt is retained only after decoding starts; share the
   // last prefill position instead so peers can start sooner.
   const auto target =
@@ -1509,6 +1541,24 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
       impl_->prompt_snapshot = std::move(taken.snapshot);
     }
     impl_->AdvancePromptTarget();
+  }
+  // Only pay for an eager snapshot when another matching prompt is waiting.
+  // The snapshot is optional and follows normal admission and persistence.
+  if (reached_frontier && impl_->share_complete && !impl_->stopped &&
+      impl_->prefill_offset == impl_->snapshot_tokens.size()) {
+    impl_->CapturePromptSnapshot(true);
+    if (impl_->prompt_snapshot && impl_->retain_snapshot) {
+      try {
+        impl_->snapshot_metrics.snapshot_bytes += impl_->lease->PublishSnapshot(
+            impl_->snapshot_tokens, std::move(impl_->prompt_snapshot), true);
+      } catch (...) {
+        impl_->lease->SkipSnapshot(SnapshotEventReason::kCaptureFailure,
+                                   impl_->snapshot_bytes,
+                                   impl_->snapshot_tokens.size());
+      }
+      impl_->retain_snapshot = false;
+    }
+    impl_->share_complete = false;
   }
   if (!reached_frontier &&
       impl_->prefill_offset == impl_->snapshot_tokens.size())

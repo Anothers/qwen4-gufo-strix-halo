@@ -19,9 +19,11 @@
 #pragma once
 
 #include <algorithm>
+#include <string_view>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 #include "src/models/qwen4_35b_a3b/dflash2.hpp"
 
@@ -93,28 +95,56 @@ private:
 struct Dflash2Costs {
   static constexpr int kMaxRows = 64;
   [[nodiscard]] static double Verify(int rows, std::uint32_t context = 0,
-                                     int sessions = 1) {
-    // one session: measured per width (1..8 rows)
-    static constexpr std::array<double, 9> kOne{0.0,  31.6, 37.0, 41.7, 45.9,
-                                                50.0, 53.5, 58.3, 63.0};
-    // sessions x one row, then the per-row slope of a batch
-    static constexpr std::array<double, 9> kBase{0.0,  31.6, 46.8, 53.4, 65.0,
-                                                 76.7, 85.6, 94.5, 95.5};
+                                     int sessions = 1,
+                                     double target_scale = 1.0) {
+    // Measured on Stock Qwen4-35B-A3B 40L (gfx1151, UD-Q4_K_XL, 2026-12-06):
+    // Convex MoE curve: M=2..4 adds ~2.2ms/row, M=4..6 adds ~2.7ms/row, M=6..8 adds ~3.6ms/row.
+    static constexpr std::array<double, 9> kOneLinux{
+        0.0, 18.3, 21.0, 23.2, 25.4, 28.0, 30.8, 34.3, 38.0};
+    // Measured on nova01 Windows (gfx1151, LPDDR5X-7500, PLE_VRAM=1, 2026-12-07):
+    static constexpr std::array<double, 9> kOneNova01{
+        0.0, 18.6, 20.8, 22.8, 24.5, 26.3, 28.2, 29.7, 31.3};
+    static const bool use_nova01_cost = [] {
+      const char* e = std::getenv("GUFO_D2_COST_PROFILE");
+      return e != nullptr && std::string_view(e) == "nova01";
+    }();
+    const auto& kOne = use_nova01_cost ? kOneNova01 : kOneLinux;
+    static constexpr std::array<double, 9> kBase{0.0,  18.3, 26.5, 31.0, 37.5,
+                                                 44.0, 49.5, 54.5, 56.0};
     sessions = std::clamp(sessions, 1, 8);
     rows = std::max(rows, sessions);
     double ms;
     if (sessions == 1 && rows <= 8) {
       ms = kOne[rows];
     } else {
-      const double slope = sessions <= 3 ? 4.8 : sessions == 4 ? 4.5 : 4.15;
+      const double slope = sessions <= 3 ? 3.1 : sessions == 4 ? 2.9 : 2.7;
       ms = kBase[sessions] + slope * (rows - sessions);
     }
     const double k = std::min<double>(context, 262144) / 4096.0;
-    ms += k * (0.1 * sessions + 0.02 * (rows - sessions));
-    return ms;
+    ms += k * (0.22 * sessions + 0.015 * (rows - sessions));
+    if (target_scale <= 1.001) return ms;
+    // On looped passes, Core weights are hot in MALL/L2 from Pass 0,
+    // so marginal draft rows add smaller incremental latency than 1-row base!
+    const double base_one = sessions == 1 ? kOne[1] : kBase[sessions];
+    const double slope_scale = 1.0 + 0.35 * (target_scale - 1.0);
+    return base_one * target_scale + (ms - base_one) * slope_scale;
+  }
+  /// Tree verification cost: sibling branches at the same position share
+  /// hidden state & MoE experts (~25% cheaper marginal MoE cost than a new depth).
+  [[nodiscard]] static double VerifyTree(int total_rows, int sibling_rows,
+                                         std::uint32_t context = 0,
+                                         double target_scale = 1.0) {
+    const double eff = std::max(1.0, static_cast<double>(total_rows) -
+                                         0.25 * static_cast<double>(sibling_rows));
+    const int lo = std::clamp(static_cast<int>(eff), 1, 8);
+    const int hi = std::min(8, lo + 1);
+    const double frac = eff - static_cast<double>(lo);
+    const double c_lo = Verify(lo, context, 1, target_scale);
+    const double c_hi = Verify(hi, context, 1, target_scale);
+    return c_lo + frac * (c_hi - c_lo);
   }
   [[nodiscard]] static double Draft(int sessions) {
-    return 2.2 + 0.6 * (std::max(sessions, 1) - 1);
+    return 1.35 + 0.40 * (std::max(sessions, 1) - 1);
   }
 };
 
@@ -127,15 +157,25 @@ struct Dflash2Costs {
 [[nodiscard]] inline int ChooseDflash2Width(const float* p, int n,
                                             const Dflash2Calibration& cal,
                                             std::uint32_t context,
-                                            double draft_ms, bool lookahead) {
+                                            double draft_ms, bool lookahead,
+                                            double target_scale = 1.0,
+                                            double survival_mult = 1.0) {
+  static const int fixed_width = [] {
+    const char* env = std::getenv("GUFO_D2_FIXED_WIDTH");
+    return env != nullptr ? std::atoi(env) : -1;
+  }();
+  if (fixed_width >= 0) {
+    return std::min(n, fixed_width);
+  }
   double survive = 1, expect = 1;
   int best = 0;
-  double best_rate = 1 / (draft_ms + Dflash2Costs::Verify(1, context));
+  double best_rate =
+      1 / (draft_ms + Dflash2Costs::Verify(1, context, 1, target_scale));
   for (int w = 1; w <= n; ++w) {
-    survive *= cal.Estimate(p[w - 1]);
+    survive *= std::clamp(cal.Estimate(p[w - 1]) * survival_mult, 0.01, 0.999);
     expect += survive;
-    const double rate =
-        expect / (draft_ms + Dflash2Costs::Verify(w + 1, context));
+    const double rate = expect /
+        (draft_ms + Dflash2Costs::Verify(w + 1, context, 1, target_scale));
     if (rate > best_rate) {
       best_rate = rate;
       best = w;
@@ -158,7 +198,18 @@ inline void ChooseDflash2BatchWidths(int sessions, const float* const* p,
                                      const Dflash2Calibration* const* cal,
                                      std::uint32_t context, double draft_ms,
                                      bool lookahead, int* w, int fixed_rows = 0,
-                                     int fixed_sessions = 0) {
+                                     int fixed_sessions = 0,
+                                     double target_scale = 1.0) {
+  static const int fixed_batch_width = [] {
+    const char* env = std::getenv("GUFO_D2_FIXED_WIDTH");
+    return env != nullptr ? std::atoi(env) : -1;
+  }();
+  if (fixed_batch_width >= 0) {
+    for (int i = 0; i < sessions; ++i) {
+      w[i] = std::min(n[i], fixed_batch_width);
+    }
+    return;
+  }
   const int all = sessions + fixed_sessions;
   std::array<double, 8> survive{};
   std::array<int, 8> at{};
@@ -169,8 +220,8 @@ inline void ChooseDflash2BatchWidths(int sessions, const float* const* p,
   }
   int rows = sessions + fixed_rows;
   double expect = sessions + fixed_rows;
-  double best_rate =
-      expect / (draft_ms + Dflash2Costs::Verify(rows, context, all));
+  double best_rate = expect /
+      (draft_ms + Dflash2Costs::Verify(rows, context, all, target_scale));
   int best_rows = rows;
   while (rows < Dflash2Costs::kMaxRows) {
     int pick = -1;
@@ -191,8 +242,8 @@ inline void ChooseDflash2BatchWidths(int sessions, const float* const* p,
     order[rows] = pick;
     ++rows;
     expect += gain;
-    const double rate =
-        expect / (draft_ms + Dflash2Costs::Verify(rows, context, all));
+    const double rate = expect /
+        (draft_ms + Dflash2Costs::Verify(rows, context, all, target_scale));
     if (rate > best_rate) {
       best_rate = rate;
       best_rows = rows;

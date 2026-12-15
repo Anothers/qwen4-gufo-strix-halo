@@ -3,6 +3,8 @@
 #if defined(ENGINE_ENABLE_HIP)
 
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -290,7 +292,8 @@ public:
           model_->DecodeConcurrency(),
           models::qwen4_35b_a3b::RopePositionPolicy(
               model_->config().rope_scaling),
-          artifact_scheme, draft_scheme);
+          artifact_scheme, draft_scheme,
+          model_->LoopAdapterIdentityTag());
     } else {
       component_identity_ =
           Qwen4ProcessIdentity(model_.get(), max_context_, use_mtp_,
@@ -843,7 +846,8 @@ std::shared_ptr<ext::TextModelRunner> CreateQwen4TextRunner(
     std::string artifact_fingerprint, std::string draft_artifact_fingerprint,
     std::string_view artifact_scheme, std::string_view draft_scheme) {
   const bool use_mtp =
-      speculative_config.backend == ext::TextSpeculativeBackend::kMtp;
+      speculative_config.backend == ext::TextSpeculativeBackend::kMtp ||
+      model->HasMtp();
   return std::make_shared<Qwen4TextRunner>(
       std::move(model), max_context, use_mtp,
       speculative_config.max_draft_tokens, std::move(artifact_fingerprint),
@@ -903,12 +907,13 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           "MTP block";
     return nullptr;
   }
+  const bool load_mtp = use_mtp || (use_dflash && !mtp_path.empty());
   std::string load_error;
   auto model = Model::Load(
       options.model_path,
       ModelOptions{
           .max_context = max_context,
-          .mtp_model_path = use_mtp ? mtp_path : std::string{},
+          .mtp_model_path = load_mtp ? mtp_path : std::string{},
           .dflash_model_path =
               use_dflash ? options.speculative.draft_model_path : std::string{},
           .vision_model_path = options.vision_model_path,
@@ -971,7 +976,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   Fingerprints ids{options.disk_cache.model_artifact_fingerprint,
                    options.disk_cache.draft_model_artifact_fingerprint};
   if (!options.disk_cache.directory.empty() &&
-      !fingerprints(*model, use_mtp, &ids, error))
+      !fingerprints(*model, use_mtp || model->HasMtp(), &ids, error))
     return nullptr;
   return CreateQwen4TextRunner(std::move(model), max_context,
                                options.speculative, ids.model, ids.draft,
@@ -1003,8 +1008,38 @@ std::shared_ptr<ext::TextModelRunner> CreateQwen4TextRunner(
   }
   const std::uint32_t qwen4exp_native_context =
       reader->GetMetadataUint32("qwen4exp.context_length").value_or(0);
-  const std::string gguf_mtp_path = ResolveMtpPath(
-      *reader, options.model_path, options.speculative.draft_model_path);
+  auto ResolveDmtpMtpPath = [&](const std::string& dflash_path,
+                                const std::string& trunk_path) -> std::string {
+    if (dflash_path.empty()) return {};
+    std::string rerr;
+    auto rd = core::GgufReader::OpenFile(dflash_path, &rerr);
+    if (!rd) return {};
+    bool is_dmtp = false;
+    if (const auto* mv = rd->FindMetadata("dflash.dmtp")) {
+      if (const auto* bv = std::get_if<bool>(&mv->value); bv && *bv)
+        is_dmtp = true;
+    }
+    if (!is_dmtp) return {};
+    if (const char* env = std::getenv("GUFO_DMTP_MTP_MODEL");
+        env != nullptr && *env != '\0') {
+      return std::string(env);
+    }
+    namespace fs = std::filesystem;
+    const std::array<fs::path, 2> candidates = {
+        fs::path(dflash_path).parent_path() / "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        fs::path(trunk_path).parent_path() / "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+    };
+    for (const auto& c : candidates) {
+      if (fs::exists(c)) return c.string();
+    }
+    return {};
+  };
+  const std::string gguf_mtp_path =
+      options.speculative.backend == ext::TextSpeculativeBackend::kDFlash
+          ? ResolveDmtpMtpPath(options.speculative.draft_model_path,
+                               options.model_path)
+          : ResolveMtpPath(*reader, options.model_path,
+                           options.speculative.draft_model_path);
   const auto gguf_fingerprints = [&](const Model&, bool use_mtp,
                                      Fingerprints* ids,
                                      std::string* fingerprint_error) {

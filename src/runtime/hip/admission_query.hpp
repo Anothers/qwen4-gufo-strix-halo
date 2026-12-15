@@ -14,6 +14,7 @@
 
 #include "src/platform/os/gpu_budget.hpp"
 #include "src/platform/os/os_info.hpp"
+#include "src/platform/os/pages.hpp"
 #include "src/runtime/hip/admission_memory.hpp"
 #include "src/runtime/hip/state_memory.hpp"
 #include "src/runtime/logging/logging.hpp"
@@ -88,7 +89,7 @@ QueryDeviceLocalBudget() {
   memory.local = detail::QueryDeviceLocalBudget();
   if (memory.local.has_value()) {
     if (const auto host = platform::QueryHostMemory())
-      memory.host_available_bytes = mem::LessOutstanding(host->available_bytes);
+      memory.host_available_bytes = platform::DevicePagesUseHostMemory() ? mem::LessOutstanding(host->available_bytes) : host->available_bytes;
   }
   memory.free_bytes = AdmissionFreeBytes(memory.hip_free_bytes, memory.local,
                                          memory.host_available_bytes,

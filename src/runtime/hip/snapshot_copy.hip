@@ -175,4 +175,13 @@ hipError_t CopySnapshotToDevice(void* destination, const void* source,
   return hipSuccess;
 }
 
+void WarmupSnapshotCopy(hipStream_t stream) {
+  hipLaunchKernelGGL(CopyAlignedSnapshot, dim3(1), dim3(1), 0, stream,
+                     static_cast<unsigned char*>(nullptr),
+                     static_cast<const unsigned char*>(nullptr),
+                     std::size_t{0});
+  (void)hipStreamSynchronize(stream);
+  (void)hipGetLastError();
+}
+
 }  // namespace gufo::hip

@@ -22,20 +22,32 @@
 namespace gufo::mem {
 namespace {
 
+bool WinVmmEnabled() noexcept {
+  static const bool on = [] {
+    const char* e = std::getenv("GUFO_WIN_VMM");
+    return e != nullptr && std::string_view(e) != "0";
+  }();
+  return on;
+}
+
 bool SupportsDemandMapping(int device, const hipMemAllocationProp& prop) {
-  // The ledger holds outstanding state back from host budgets, which is
-  // only right where device pages are host RAM.
-  if (!platform::DevicePagesUseHostMemory())
+  // On Linux unified GTT, device pages share host RAM. On Windows UMA with
+  // dedicated VRAM (e.g. Strix Halo 96 GiB UMA + 32 GiB RAM), opt-in
+  // GUFO_WIN_VMM=1 enables HIP VMM demand mapping guarded by GPU VRAM free bytes.
+  const bool host_backed = platform::DevicePagesUseHostMemory();
+  if (!host_backed && !WinVmmEnabled())
     return false;
-  int supported = 0;
-  if (hipDeviceGetAttribute(&supported,
-                            hipDeviceAttributeVirtualMemoryManagementSupported,
-                            device) != hipSuccess) {
-    (void)hipGetLastError();
-    return false;
+  if (host_backed) {
+    int supported = 0;
+    if (hipDeviceGetAttribute(&supported,
+                              hipDeviceAttributeVirtualMemoryManagementSupported,
+                              device) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    if (!supported)
+      return false;
   }
-  if (!supported)
-    return false;
   std::size_t granularity = 0;
   if (hipMemGetAllocationGranularity(&granularity, &prop,
                                      hipMemAllocationGranularityMinimum) !=
@@ -43,7 +55,19 @@ bool SupportsDemandMapping(int device, const hipMemAllocationProp& prop) {
     (void)hipGetLastError();
     return false;
   }
-  return granularity != 0 && kPageBytes % granularity == 0;
+  if (granularity == 0 || kPageBytes % granularity != 0)
+    return false;
+  if (!host_backed) {
+    void* probe = nullptr;
+    if (hipMemAddressReserve(&probe, kPageBytes, kPageBytes, nullptr, 0) !=
+        hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    (void)hipMemAddressFree(probe, kPageBytes);
+    (void)hipGetLastError();
+  }
+  return true;
 }
 
 hipMemAllocationProp DeviceProp(int device) {
@@ -191,11 +215,41 @@ std::shared_ptr<PagePool> PagePool::ForDevice(int device) {
     return nullptr;
   }
   const auto memory = platform::QueryHostMemory();
-  auto pool = std::make_shared<PagePool>(
-      device,
-      [](std::uint64_t bytes) { return CanCreatePagesWithoutReclaim(bytes); },
-      [] { return HostAvailableBytes(); },
-      BackgroundFloorBytes(memory ? memory->total_bytes : 0));
+  std::shared_ptr<PagePool> pool;
+  if (platform::DevicePagesUseHostMemory()) {
+    pool = std::make_shared<PagePool>(
+        device,
+        [](std::uint64_t bytes) { return CanCreatePagesWithoutReclaim(bytes); },
+        [] { return HostAvailableBytes(); },
+        BackgroundFloorBytes(memory ? memory->total_bytes : 0));
+  } else {
+    // Dedicated Windows UMA VRAM: guard pre-allocation against GPU free memory,
+    // leaving headroom so recycled pages never spill into WDDM shared RAM.
+    std::size_t heap_free = 0, heap_total = 0;
+    (void)hipMemGetInfo(&heap_free, &heap_total);
+    const std::uint64_t vram_floor =
+        std::clamp<std::uint64_t>(heap_total / 8, std::uint64_t{4} << 30,
+                                  std::uint64_t{16} << 30);
+    pool = std::make_shared<PagePool>(
+        device,
+        [vram_floor](std::uint64_t bytes) {
+          std::size_t f = 0, t = 0;
+          if (hipMemGetInfo(&f, &t) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+          }
+          return f >= bytes + vram_floor;
+        },
+        []() -> std::uint64_t {
+          std::size_t f = 0, t = 0;
+          if (hipMemGetInfo(&f, &t) != hipSuccess) {
+            (void)hipGetLastError();
+            return 0;
+          }
+          return f;
+        },
+        vram_floor);
+  }
   (*pools)[device] = pool;
   return pool;
 }
@@ -1069,7 +1123,10 @@ void PagePool::MapAhead(const std::shared_ptr<Region>& region,
 void PagePool::Warm(std::size_t bytes) {
   {
     std::lock_guard lock(mutex_);
-    warm_bytes_ = std::min(kWarmCapBytes, warm_bytes_ + bytes);
+    const std::size_t cap = platform::DevicePagesUseHostMemory()
+                                ? kWarmCapBytes
+                                : std::min(kWarmCapBytes, std::size_t{512} << 20);
+    warm_bytes_ = std::min(cap, warm_bytes_ + bytes);
   }
   wake_.notify_one();
 }
@@ -1092,6 +1149,9 @@ std::size_t PagePool::TargetFreePages() {
       StateLedger::Process().UnmappedBytes() / kPageBytes;
   const std::size_t wanted = std::max(refilling_ ? kHighPages : kLowPages,
                                       free + warm_bytes_ / kPageBytes);
+  if (!platform::DevicePagesUseHostMemory()) {
+    return std::min({unmapped, wanted, std::size_t{256}});
+  }
   return std::min(unmapped, wanted);
 }
 

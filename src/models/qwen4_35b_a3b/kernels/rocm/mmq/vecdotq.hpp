@@ -329,7 +329,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
 
         const int vi = (v >> (2*i)) & 0x03030303;
 
-        sumf_d += d8[i] * (ggml_hip_dp4a(vi, u[i], 0) * (sc & 0xF)); // SIMD dot product
+        sumf_d += d8[i] * __mul24(ggml_hip_dp4a(vi, u[i], 0), sc & 0xF); // SIMD dot product
 
         // fill int with 4x m
         int m = sc >> 4;
@@ -425,7 +425,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
 
         const int vi = __vsubss4(vil, vih);
 
-        sumf += d8[i] * (ggml_hip_dp4a(vi, u[i], 0) * sc); // SIMD dot product
+        sumf += d8[i] * __mul24(ggml_hip_dp4a(vi, u[i], 0), sc); // SIMD dot product
     }
 
     return d3 * sumf;
@@ -447,7 +447,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
             sumi_sc = ggml_hip_dp4a(v[i], u[i], sumi_sc); // SIMD dot product
         }
 
-        sumi += sumi_sc * scales[i0 / (QI8_1/2)];
+        sumi += __mul24(sumi_sc, static_cast<int>(scales[i0 / (QI8_1/2)]));
     }
 
     return d3*d8 * sumi;
@@ -472,8 +472,8 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
         const int dot1 = ggml_hip_dp4a(v1i, u[2*i+1], ggml_hip_dp4a(v0i, u[2*i+0], 0)); // SIMD dot product
         const int dot2 = ggml_hip_dp4a(0x01010101, u[2*i+1], ggml_hip_dp4a(0x01010101, u[2*i+0], 0)); // sum of u
 
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);  // multiply constant part of q4_K with sum of q8_1 values
+        sumf_d += d8[i] * __mul24(dot1, static_cast<int>(sc[i]));
+        sumf_m += d8[i] * __mul24(dot2, static_cast<int>(m[i]));  // multiply constant part of q4_K with sum of q8_1 values
     }
 
     const float2 dm4f = __half22float2(dm4);
@@ -500,7 +500,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
 
         const float2 ds8f = __half22float2(ds8[i]);
 
-        sumf_d += ds8f.x * (sc[i] * sumi_d);
+        sumf_d += ds8f.x * __mul24(static_cast<int>(sc[i]), sumi_d);
         sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
     }
 
@@ -534,8 +534,8 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         const int dot1 = ggml_hip_dp4a(v0i, u[2*i+0], ggml_hip_dp4a(v1i, u[2*i+1], 0)); // SIMD dot product
         const int dot2 = ggml_hip_dp4a(0x01010101, u[2*i+0], ggml_hip_dp4a(0x01010101, u[2*i+1], 0)); // sum of u
 
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d += d8[i] * __mul24(dot1, static_cast<int>(sc[i]));
+        sumf_m += d8[i] * __mul24(dot2, static_cast<int>(m[i]));
 
     }
 
@@ -563,7 +563,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 
         const float2 ds8f = __half22float2(ds8[i]);
 
-        sumf_d += ds8f.x * (sc[i] * sumi_d);
+        sumf_d += ds8f.x * __mul24(static_cast<int>(sc[i]), sumi_d);
         sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
     }
 
@@ -576,6 +576,17 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
 #define VDR_Q6_K_Q8_1_MMQ  8
 
 // contiguous v/x values
+static __device__ __forceinline__ int q6k_sub32_perm(int vil, int vih) {
+#if defined(__gfx1151__) || defined(__HIP_PLATFORM_AMD__)
+    const uint32_t u_vil = static_cast<uint32_t>(vil);
+    const uint32_t u_vih = static_cast<uint32_t>(vih);
+    const uint32_t top3 = __builtin_amdgcn_perm(0x00000000u, 0xE0E0E0E0u, (u_vih >> 3) & 0x04040404u);
+    return static_cast<int>(u_vil | (u_vih & 0x10101010u) | top3);
+#else
+    return __vsubss4((vil | vih), 0x20202020);
+#endif
+}
+
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     const int & vl, const int & vh, const int * __restrict__ u, const int8_t * __restrict__ scales,
     const float & d, const float * __restrict__ d8) {
@@ -590,9 +601,9 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
 
         const int vih = ((vh >> (4*i)) << 4) & 0x30303030;
 
-        const int vi = __vsubss4((vil | vih), 0x20202020); // vi = (vil | vih) - 32
+        const int vi = q6k_sub32_perm(vil, vih); // K7: 3-cycle v_perm_b32 replacing emulated __vsubss4
 
-        sumf += d8[i] * (ggml_hip_dp4a(vi, u[i], 0) * sc); // SIMD dot product
+        sumf += d8[i] * __mul24(ggml_hip_dp4a(vi, u[i], 0), sc); // SIMD dot product
     }
 
     return d*sumf;
@@ -894,15 +905,21 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1(
     vh[0] = qh[0] >> bq8_offset;
     vh[1] = qh[4] >> bq8_offset;
 
-    const uint16_t * scales = (const uint16_t *)bq5_K->scales;
     uint16_t aux[2];
-    const int j = bq8_offset/2;
-    if (j < 2) {
-        aux[0] = scales[j+0] & 0x3f3f;
-        aux[1] = scales[j+2] & 0x3f3f;
-    } else {
-        aux[0] = ((scales[j+2] >> 0) & 0x0f0f) | ((scales[j-2] & 0xc0c0) >> 2);
-        aux[1] = ((scales[j+2] >> 4) & 0x0f0f) | ((scales[j-0] & 0xc0c0) >> 2);
+    {
+        // K7: branchless 32-bit aligned scale unpack (eliminates wave divergence in Q5_K)
+        const uint32_t * words = (const uint32_t *)bq5_K->scales;
+        const int j = bq8_offset/2;
+        const int shift = 16 * (j & 1);
+        const uint32_t lo  = (words[0] >> shift) & 0xffff;
+        const uint32_t mid = (words[1] >> shift) & 0xffff;
+        const uint32_t hi  = (words[2] >> shift) & 0xffff;
+        const uint32_t low0  = lo  & 0x3f3f;
+        const uint32_t low1  = mid & 0x3f3f;
+        const uint32_t high0 = ((hi >> 0) & 0x0f0f) | ((lo  & 0xc0c0) >> 2);
+        const uint32_t high1 = ((hi >> 4) & 0x0f0f) | ((mid & 0xc0c0) >> 2);
+        aux[0] = j < 2 ? low0 : high0;
+        aux[1] = j < 2 ? low1 : high1;
     }
     const uint8_t * sc = (const uint8_t *)aux;
     const uint8_t * m  = sc + 2;
@@ -1277,7 +1294,7 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     }
 
     const int ls = ((bq4->scales_l[iqs/8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs/2)) & 0x03) << 4);
-    sumi *= ls - 32;
+    sumi = __mul24(sumi, ls - 32);
 
     const float d = __half2float(bq4->d) * __low2float(bq8_1[iqs/4].ds);
     return d * sumi;
@@ -1349,5 +1366,61 @@ struct Q4MoeFragment {
     }
     const float2 dmf = __half22float2(dm);
     return __builtin_fmaf(-dmf.y, sumf_m, __builtin_fmaf(dmf.x, sumf_d, sum));
+  }
+};
+
+// K7: Hoisted Q5_K MoE weight fragment for multi-token gate/up & coalesced down_exps.
+struct Q5MoeFragment {
+  int vl[2];
+  int vh[2];
+  uint16_t aux[2];
+  half2 dm;
+
+  __device__ __forceinline__ Q5MoeFragment(const void* weights, int block,
+                                           int iqs) {
+    const auto* w = static_cast<const block_q5_K*>(weights) + block;
+    const int offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+    const auto* ql = reinterpret_cast<const int*>(
+        w->qs + 16 * offset + 4 * ((iqs / 2) % 4));
+    const auto* qh = reinterpret_cast<const int*>(
+        w->qh + 4 * ((iqs / 2) % 4));
+    vl[0] = ql[0];
+    vl[1] = ql[4];
+    vh[0] = qh[0] >> offset;
+    vh[1] = qh[4] >> offset;
+    dm = w->dm;
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(w->scales);
+    const int j = offset / 2;
+    const int shift = 16 * (j & 1);
+    const uint32_t lo  = (words[0] >> shift) & 0xffff;
+    const uint32_t mid = (words[1] >> shift) & 0xffff;
+    const uint32_t hi  = (words[2] >> shift) & 0xffff;
+    const uint32_t low0  = lo  & 0x3f3f;
+    const uint32_t low1  = mid & 0x3f3f;
+    const uint32_t high0 = ((hi >> 0) & 0x0f0f) | ((lo  & 0xc0c0) >> 2);
+    const uint32_t high1 = ((hi >> 4) & 0x0f0f) | ((mid & 0xc0c0) >> 2);
+    aux[0] = j < 2 ? low0 : high0;
+    aux[1] = j < 2 ? low1 : high1;
+  }
+
+  __device__ __forceinline__ void Load(const block_q8_1* x, int iqs, int u[4],
+                                       float d8[2]) const {
+    const int offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const auto* block = x + offset + i;
+      d8[i] = __low2float(block->ds);
+      const auto* q = reinterpret_cast<const int*>(block->qs) + ((iqs / 2) % 4);
+      u[2 * i] = q[0];
+      u[2 * i + 1] = q[4];
+    }
+  }
+
+  __device__ __forceinline__ float Dot(const block_q8_1* x, int iqs) const {
+    int u[4];
+    float d8[2];
+    Load(x, iqs, u, d8);
+    const auto* sc = reinterpret_cast<const uint8_t*>(aux);
+    return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, sc + 2, dm, d8);
   }
 };

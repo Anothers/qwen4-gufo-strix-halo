@@ -148,11 +148,8 @@ static __global__ void quantize_mmq_q8_1(
     amax = fmaxf(amax, fabsf(xi.z));
     amax = fmaxf(amax, fabsf(xi.w));
 
-    // Exchange max. abs. value between vals_per_scale/4 threads.
-#pragma unroll
-    for (int offset = vals_per_scale/8; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor(amax, offset, WARP_SIZE));
-    }
+    // Exchange max. abs. value between vals_per_scale/4 threads via 0-ULP DPP/permlane.
+    amax = warp_reduce_max<vals_per_scale / 4>(amax);
 
     const float d_inv = 127.0f / amax;
     char4 q;
@@ -167,11 +164,8 @@ static __global__ void quantize_mmq_q8_1(
         // d*sum(q) of the quantized values, as in quantize_q8_1.
         int sumq = q.x + q.y + q.z + q.w;
 
-        // Calculate sums across vals_per_sum/4 threads.
-#pragma unroll
-        for (int offset = vals_per_sum/8; offset > 0; offset >>= 1) {
-            sumq += __shfl_xor(sumq, offset, WARP_SIZE);
-        }
+        // Calculate sums across vals_per_sum/4 threads via 0-ULP DPP/permlane.
+        sumq = warp_reduce_sum<vals_per_sum / 4>(sumq);
         sum = d*sumq;
     }
 

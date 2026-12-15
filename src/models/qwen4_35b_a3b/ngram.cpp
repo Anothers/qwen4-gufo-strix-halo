@@ -2,8 +2,18 @@
 
 #include "src/models/qwen4_35b_a3b/ngram_remainder.hpp"
 
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#endif
+#if defined(_WIN32)
+#include <intrin.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 #include <algorithm>
@@ -14,9 +24,16 @@
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/platform/fs.hpp>
 #include <gufo/ext/platform/mapped_file.hpp>
+#include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace gufo::models::qwen4_35b_a3b {
 namespace {
@@ -26,7 +43,33 @@ constexpr std::size_t kPage = 4096;
 // pass, but a prefill's first chunk waits for its own gather. Readers block
 // in `pread`, so the pool sets that gather's queue depth.
 constexpr std::size_t kWorkers = 128;
+constexpr std::size_t kMappedWorkers = 16;
 constexpr std::size_t kReadBatch = 8;
+constexpr std::size_t kMappedReadBatch = 64;
+
+#if !defined(_WIN32)
+std::uint64_t ReadLinuxNonCmaAvailableBytes() noexcept {
+  std::ifstream meminfo("/proc/meminfo");
+  if (!meminfo.is_open()) {
+    return 0;
+  }
+  std::uint64_t mem_avail_kb = 0;
+  std::uint64_t cma_free_kb = 0;
+  std::string key;
+  std::uint64_t val = 0;
+  std::string unit;
+  while (meminfo >> key >> val) {
+    std::getline(meminfo, unit);
+    if (key == "MemAvailable:") {
+      mem_avail_kb = val;
+    } else if (key == "CmaFree:") {
+      cma_free_kb = val;
+    }
+  }
+  return mem_avail_kb > cma_free_kb ? (mem_avail_kb - cma_free_kb) * 1024ULL
+                                    : 0ULL;
+}
+#endif
 constexpr std::size_t kBatchJobs = 1024;
 constexpr std::size_t kCacheBytes = 128 * 1024 * 1024;
 // An idle SSD leaves its active power state: on a WD SN7100 a 4 KiB direct
@@ -39,7 +82,7 @@ constexpr std::size_t kCacheBytes = 128 * 1024 * 1024;
 constexpr auto kWarmInterval = std::chrono::milliseconds(10);
 constexpr auto kWarmWindow = std::chrono::milliseconds(250);
 
-#if defined(__GNUC__) && defined(__x86_64__)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 // bf16 -> f32 is a 16-bit shift of the raw bits, so the widening needs no
 // float conversions: zero-extend, shift, reinterpret each 16-lane group.
 __attribute__((target("avx512f"))) void DecodeBf16Avx512(
@@ -124,6 +167,25 @@ NgramTable::~NgramTable() {
   if (warmer_.joinable()) {
     warmer_.join();
   }
+#if !defined(_WIN32)
+  if (mapped_view_ != nullptr) {
+    ::munmap(mapped_view_, mapped_view_size_);
+    mapped_view_ = nullptr;
+    mapped_rows_ = nullptr;
+    mapped_view_size_ = 0;
+  }
+#else
+  if (mapped_view_ != nullptr) {
+    ::UnmapViewOfFile(mapped_view_);
+    mapped_view_ = nullptr;
+    mapped_rows_ = nullptr;
+    mapped_view_size_ = 0;
+  }
+  if (mapped_section_ != nullptr) {
+    ::CloseHandle(static_cast<HANDLE>(mapped_section_));
+    mapped_section_ = nullptr;
+  }
+#endif
   if (file_ != platform::kInvalidFile) {
     platform::CloseFile(file_);
   }
@@ -175,11 +237,111 @@ std::unique_ptr<NgramTable> NgramTable::OpenRows(
   t->type_ = type;
   t->row_dim_ = row_dim;
   t->row_bytes_ = row_bytes;
+  t->rows_ = rows;
+  t->base_offset_ = file_offset;
+#if !defined(_WIN32)
+  const char* mmap_env = std::getenv("GUFO_QWEN4_PLE_MMAP");
+  const bool disable_mmap =
+      mmap_env != nullptr && std::string_view(mmap_env) == "0";
+  const bool force_mmap =
+      mmap_env != nullptr && std::string_view(mmap_env) == "1";
+  const std::uint64_t total_bytes = rows * static_cast<std::uint64_t>(row_bytes);
+  const std::uint64_t non_cma_avail = ReadLinuxNonCmaAvailableBytes();
+  if (!disable_mmap && platform::FileValid(file) && total_bytes > 0 &&
+      (force_mmap || (total_bytes <= (16ULL << 30) &&
+                      non_cma_avail >= total_bytes + (16ULL << 30)))) {
+    const std::size_t page = platform::SystemPageSize();
+    const std::uint64_t map_off =
+        file_offset & ~static_cast<std::uint64_t>(page - 1);
+    const std::size_t head_pad =
+        static_cast<std::size_t>(file_offset - map_off);
+    const std::size_t view_size =
+        head_pad + static_cast<std::size_t>(total_bytes);
+    void* view = ::mmap(nullptr, view_size, PROT_READ, MAP_SHARED, file,
+                        static_cast<off_t>(map_off));
+    if (view != MAP_FAILED) {
+      (void)::madvise(view, view_size, MADV_WILLNEED);
+      const char* prefault_env = std::getenv("GUFO_QWEN4_PLE_PREFAULT");
+      const bool do_prefault =
+          prefault_env == nullptr || std::string_view(prefault_env) != "0";
+      if (do_prefault) {
+        const auto* bytes = static_cast<const std::uint8_t*>(view);
+        const std::size_t total_pages = (view_size + page - 1) / page;
+        const std::size_t pf_threads =
+            std::min<std::size_t>(kMappedWorkers, std::max<std::size_t>(1, total_pages));
+        std::vector<std::thread> pfs;
+        pfs.reserve(pf_threads);
+        for (std::size_t tid = 0; tid < pf_threads; ++tid) {
+          pfs.emplace_back([bytes, view_size, page, total_pages, pf_threads, tid] {
+            const std::size_t begin_page = (total_pages * tid) / pf_threads;
+            const std::size_t end_page = (total_pages * (tid + 1)) / pf_threads;
+            std::uint64_t acc = 0;
+            for (std::size_t p_idx = begin_page; p_idx < end_page; ++p_idx) {
+              const std::size_t off = p_idx * page;
+              if (off < view_size) {
+                acc += bytes[off];
+              }
+            }
+            asm volatile("" : : "r"(acc) : "memory");
+          });
+        }
+        for (auto& th : pfs) {
+          th.join();
+        }
+      }
+      const char* mlock_env = std::getenv("GUFO_QWEN4_PLE_MLOCK");
+      if (mlock_env != nullptr && std::string_view(mlock_env) == "1") {
+        (void)::mlock(view, view_size);
+      }
+      t->mapped_view_ = view;
+      t->mapped_view_size_ = view_size;
+      t->mapped_rows_ = static_cast<const std::uint8_t*>(view) + head_pad;
+      for (std::size_t i = 0; i < kMappedWorkers; ++i) {
+        t->workers_.emplace_back([raw = t.get()] { raw->Worker(); });
+      }
+      return t;
+    }
+  }
+#else
+  const char* mmap_env = std::getenv("GUFO_QWEN4_PLE_MMAP");
+  const bool disable_mmap =
+      mmap_env != nullptr && std::string_view(mmap_env) == "0";
+  const std::uint64_t total_bytes = rows * static_cast<std::uint64_t>(row_bytes);
+  if (!disable_mmap && platform::FileValid(file) && total_bytes > 0) {
+    SYSTEM_INFO si{};
+    ::GetSystemInfo(&si);
+    const std::uint64_t gran =
+        si.dwAllocationGranularity > 0 ? si.dwAllocationGranularity : 65536ULL;
+    const std::uint64_t map_off = file_offset & ~(gran - 1ULL);
+    const std::size_t head_pad =
+        static_cast<std::size_t>(file_offset - map_off);
+    const std::size_t view_size =
+        head_pad + static_cast<std::size_t>(total_bytes);
+    HANDLE sec = ::CreateFileMappingW(
+        static_cast<HANDLE>(file), nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (sec != nullptr) {
+      void* view = ::MapViewOfFile(
+          sec, FILE_MAP_READ,
+          static_cast<DWORD>(map_off >> 32),
+          static_cast<DWORD>(map_off & 0xFFFFFFFFULL),
+          view_size);
+      if (view != nullptr) {
+        t->mapped_section_ = sec;
+        t->mapped_view_ = view;
+        t->mapped_view_size_ = view_size;
+        t->mapped_rows_ = static_cast<const std::uint8_t*>(view) + head_pad;
+        for (std::size_t i = 0; i < kMappedWorkers; ++i) {
+          t->workers_.emplace_back([raw = t.get()] { raw->Worker(); });
+        }
+        return t;
+      }
+      ::CloseHandle(sec);
+    }
+  }
+#endif
   t->cache_count_ = std::bit_floor(kCacheBytes / t->row_bytes_);
   t->cache_entries_ = std::make_unique<CacheEntry[]>(t->cache_count_);
   t->cache_rows_.resize(t->cache_count_ * t->row_bytes_);
-  t->rows_ = rows;
-  t->base_offset_ = file_offset;
   // Linux direct I/O avoids retaining every touched row in the page cache;
   // Windows uses cached concurrent reads of the otherwise mapped model.
   // When the platform cannot provide it, rows read buffered through a
@@ -215,8 +377,16 @@ void NgramTable::DecodeRow(const std::uint8_t* src, float* dst,
   } else if (type_ == core::GgmlType::kQ8_0) {
     gufo::quant::DequantizeQ8_0(src, dst, row_dim_);
   } else {
-#if defined(__GNUC__) && defined(__x86_64__)
-    static const bool has_avx512f = __builtin_cpu_supports("avx512f");
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    static const bool has_avx512f = []() noexcept -> bool {
+#if defined(_WIN32)
+      int info[4] = {0, 0, 0, 0};
+      __cpuidex(info, 7, 0);
+      return (info[1] & (1 << 16)) != 0;
+#else
+      return __builtin_cpu_supports("avx512f");
+#endif
+    }();
     if (has_avx512f) {
       DecodeBf16Avx512(src, dst, row_dim_);
       return;
@@ -232,6 +402,14 @@ void NgramTable::DecodeRow(const std::uint8_t* src, float* dst,
 }
 
 bool NgramTable::ReadCached(std::uint32_t row, float* dst) {
+  if (mapped_rows_ != nullptr) {
+    if (row >= rows_) {
+      return false;
+    }
+    DecodeRow(mapped_rows_ + static_cast<std::size_t>(row) * row_bytes_, dst,
+              row);
+    return true;
+  }
   if (cache_count_ == 0) {
     return false;
   }
@@ -320,9 +498,11 @@ void NgramTable::Worker() {
     }
     // Large gathers amortize the queue lock. Small gathers keep one read
     // per worker, so decode does not serialize its few rows into a batch.
-    std::array<Job, kReadBatch> batch;
+    std::array<Job, kMappedReadBatch> batch;
+    const std::size_t max_batch =
+        mapped_rows_ != nullptr ? kMappedReadBatch : kReadBatch;
     const std::size_t count = std::min(
-        jobs_.size() >= kBatchJobs ? kReadBatch : 1, jobs_.size() - next_job_);
+        jobs_.size() >= kBatchJobs ? max_batch : 1, jobs_.size() - next_job_);
     std::copy_n(jobs_.data() + next_job_, count, batch.data());
     next_job_ += count;
     lock.unlock();
@@ -366,6 +546,108 @@ void NgramTable::KeepWarm() {
     if (stop_)
       return;
   }
+}
+
+bool NgramTable::ReadRawRange(std::uint64_t byte_offset, void* dst,
+                              std::size_t bytes) const {
+  const std::uint64_t total_bytes =
+      rows_ * static_cast<std::uint64_t>(row_bytes_);
+  if (byte_offset > total_bytes || bytes > total_bytes - byte_offset) {
+    return false;
+  }
+  if (bytes == 0) return true;
+  if (mapped_rows_ != nullptr) {
+    std::memcpy(dst, mapped_rows_ + byte_offset, bytes);
+    return true;
+  }
+  if (!platform::FileValid(file_)) {
+    return false;
+  }
+  auto* out_bytes = static_cast<std::uint8_t*>(dst);
+  if (!direct_) {
+    std::size_t done = 0;
+    std::error_code ec;
+    while (done < bytes) {
+      const std::size_t chunk = std::min<std::size_t>(bytes - done, 16ULL << 20);
+      const std::size_t got = platform::ReadAt(
+          file_, base_offset_ + byte_offset + done, out_bytes + done, chunk, ec);
+      if (got == 0 && ec == std::errc::interrupted) continue;
+      if (got == 0) return false;
+      done += got;
+    }
+    return true;
+  }
+  const std::uint64_t abs_off = base_offset_ + byte_offset;
+  const std::uint64_t aligned_begin = abs_off & ~(kPage - 1);
+  const std::uint64_t aligned_end = (abs_off + bytes + kPage - 1) & ~(kPage - 1);
+  const std::size_t head = static_cast<std::size_t>(abs_off - aligned_begin);
+  const std::size_t aligned_len = static_cast<std::size_t>(aligned_end - aligned_begin);
+  std::vector<std::uint8_t> tmp(aligned_len + kPage);
+  auto* base = reinterpret_cast<std::uintptr_t>(tmp.data()) % kPage == 0
+                   ? tmp.data()
+                   : tmp.data() + (kPage - reinterpret_cast<std::uintptr_t>(tmp.data()) % kPage);
+  std::size_t done = 0;
+  std::error_code ec;
+  while (done < aligned_len) {
+    const std::size_t chunk = std::min<std::size_t>(aligned_len - done, 16ULL << 20);
+    const std::size_t got = platform::ReadAt(file_, aligned_begin + done, base + done, chunk, ec);
+    if (got == 0 && ec == std::errc::interrupted) continue;
+    if (got == 0) break;
+    done += got;
+  }
+  if (done < head + bytes) return false;
+  std::memcpy(out_bytes, base + head, bytes);
+  return true;
+}
+
+void NgramTable::ReleaseHostResources() {
+  (void)WaitRead();
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    stop_ = true;
+  }
+  wake_.notify_all();
+  warm_.notify_all();
+  for (auto& w : workers_) {
+    if (w.joinable()) w.join();
+  }
+  workers_.clear();
+  if (warmer_.joinable()) {
+    warmer_.join();
+  }
+#if !defined(_WIN32)
+  if (mapped_view_ != nullptr) {
+    (void)::munmap(mapped_view_, mapped_view_size_);
+    mapped_view_ = nullptr;
+    mapped_rows_ = nullptr;
+    mapped_view_size_ = 0;
+  }
+#else
+  if (mapped_view_ != nullptr) {
+    ::UnmapViewOfFile(mapped_view_);
+    mapped_view_ = nullptr;
+    mapped_rows_ = nullptr;
+    mapped_view_size_ = 0;
+  }
+  if (mapped_section_ != nullptr) {
+    ::CloseHandle(mapped_section_);
+    mapped_section_ = nullptr;
+  }
+#endif
+  if (platform::FileValid(file_)) {
+    platform::CloseFile(file_);
+    file_ = platform::kInvalidFile;
+  }
+  cache_entries_.reset();
+  cache_rows_.clear();
+  cache_rows_.shrink_to_fit();
+  cache_count_ = 0;
+  first_rows_.clear();
+  first_rows_.shrink_to_fit();
+  jobs_.clear();
+  jobs_.shrink_to_fit();
+  copies_.clear();
+  copies_.shrink_to_fit();
 }
 
 bool NgramTable::Read(std::span<const std::uint32_t> rows,

@@ -33,5 +33,9 @@ class TransferStream;
                                               std::size_t bytes,
                                               TransferStream& transfer);
 
+// Warms up the snapshot copy kernel module/code-object on `stream` before
+// serving so its first launch never races concurrent VMM page mapping.
+void WarmupSnapshotCopy(hipStream_t stream);
+
 }  // namespace gufo::hip
 #endif

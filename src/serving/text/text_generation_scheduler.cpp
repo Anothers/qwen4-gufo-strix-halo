@@ -1,6 +1,8 @@
 #include "src/serving/text/text_generation_scheduler.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -619,6 +621,7 @@ sched::Policy SchedulingPolicy(const std::shared_ptr<TextRunnerPool>& pool,
   return sched::Policy(
       {.profile = descriptor.scheduling,
        .incremental_prefill = descriptor.capabilities.incremental_prefill,
+       .in_pass_checkpoint = descriptor.capabilities.in_pass_checkpoint,
        .unit_tokens = scheduler_policy.prefill_unit_tokens});
 }
 
@@ -1231,8 +1234,24 @@ struct TextGenerationScheduler::Impl {
       return false;
     // A longer retained prefix, such as this conversation's previous turn,
     // already beats waiting for a peer.
-    const auto cached =
+    auto cached =
         runner_pool->CachedPrefixTokens(prompt, request->prompt_context.get());
+    static const bool publish_identical = [] {
+      const auto* flag = std::getenv("GUFO_SHARE_COMPLETE");
+      return flag && std::string_view(flag) == "1";
+    }();
+    if (publish_identical && common == leader->runner_request.prompt().size()) {
+      // For a true extension retain the previous last-interior checkpoint
+      // behavior. Do not wait on a request that opted out of cache reuse.
+      if (!leader->cache_prompt) return false;
+      if (common != prompt.size() && common > 0) --common;
+      // The complete identity has already been compared above. When the
+      // leader has fewer than kSharedPrefixMinTokens left, starting another
+      // copy of that short tail would still cost a separate forward pass.
+      if (common == prompt.size() && cached < common &&
+          common >= TextRunnerPool::Request::kSharedPrefixMinTokens)
+        cached = 0;
+    }
     // A leader may have leased a deeper native frontier than a sibling can
     // restore. Share its next planned checkpoint even for a short suffix:
     // replaying generated tokens through prefill can change recurrent state.

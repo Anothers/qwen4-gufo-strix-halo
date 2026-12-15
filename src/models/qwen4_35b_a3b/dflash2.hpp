@@ -46,8 +46,11 @@ public:
   /// Ring rows per layer: the window plus the widest commit (a wide copy's
   /// rows land before the next proposal reads the window).
   static constexpr std::size_t kRingRows = kWindow + 64;
+  /// DMTP Layer 4 (full_attention) ring window.
+  static constexpr std::size_t kDmtpFullWindow = 32768;
+  static constexpr std::size_t kDmtpFullRing = kDmtpFullWindow + 64;
   /// Features per committed row (F16).
-  static constexpr std::size_t kFeatureValues = 5 * 2560;
+  static constexpr std::size_t kFeatureValues = 5 * 2048;
 
   /// The target tensors the drafter shares (device pointers, Q8_0 rows).
   struct Target {
@@ -80,6 +83,8 @@ public:
     std::int32_t* table = nullptr;
     std::int32_t* host_table = nullptr;
     std::size_t table_count = 0;
+    std::array<std::size_t, kLayers> ring_cap{};
+    std::size_t kv_dim = 256;
     void* memory = nullptr;
   };
 
@@ -93,7 +98,7 @@ public:
     std::array<std::uint8_t, 48> reserved{};
   };
   static constexpr std::uint32_t kWindowMagic = 0x32574644;  // "DFW2"
-  static constexpr std::size_t kWindowRowBytes = 2560 * sizeof(_Float16);
+  static constexpr std::size_t kWindowRowBytes = 2048 * sizeof(_Float16);
   static constexpr std::size_t kWindowBytes =
       sizeof(WindowHeader) + kWindow * kWindowRowBytes;
   /// The window of a live context: its header and the (up to two) device
@@ -120,6 +125,9 @@ public:
   struct Request {
     State* st = nullptr;
     std::int32_t anchor = 0;
+    /// DMTP: native MTP T1 token (slot 1) and its pre-lm_head hidden [2048] on GPU.
+    std::int32_t t1 = 0;
+    const float* t1_hidden = nullptr;
     std::size_t pos = 0;
     int n = 0;
     bool sampled = false;
@@ -127,6 +135,9 @@ public:
     /// A grammar constrains the request: `ids` and `mass` are read back for
     /// greedy drafts too (Session::D2Constrain).
     bool constrained = false;
+    bool enable_ubtree = false;
+    std::array<int, kMaxDraft> tree_parents{};
+    std::array<int, kMaxDraft> tree_depths{};
     float temperature = 1.f, top_p = 1.f, min_p = 0.f;
     std::array<float, kMaxDraft> u{};
     /// Independent uniforms for a draft the grammar refuses
@@ -150,14 +161,21 @@ public:
                                                      std::string* error);
 
   /// The target layers whose inputs are the features (Executor option).
-  [[nodiscard]] static constexpr std::array<std::uint32_t, 5> TargetLayers() {
-    return {6, 16, 26, 36, 46};
+  [[nodiscard]] static constexpr std::array<std::uint32_t, 5> TargetLayers(
+      std::uint32_t num_layers = 40) {
+    const std::uint32_t off = num_layers > 40 ? num_layers - 40 : 0;
+    return {20 + off, 24 + off, 28 + off, 32 + off, 36 + off};
   }
+  [[nodiscard]] bool IsDmtp() const noexcept;
+  [[nodiscard]] bool PostNextHcMix() const noexcept;
+  [[nodiscard]] std::array<std::uint32_t, 5> CaptureLayers(
+      std::uint32_t num_layers = 40) const noexcept;
   [[nodiscard]] std::size_t WeightBytes() const noexcept {
     return weight_bytes_;
   }
-  /// Device bytes of one session's State.
+  /// Device bytes of one session's State (legacy static / instance-aware).
   [[nodiscard]] static std::size_t StateBytes() noexcept;
+  [[nodiscard]] std::size_t SessionStateBytes() const noexcept;
   [[nodiscard]] bool NewState(State* st, std::string* error) const;
   static void FreeState(State& st) noexcept;
 

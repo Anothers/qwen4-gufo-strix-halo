@@ -10,6 +10,7 @@
 #include <string>
 
 #include "src/platform/os/os_info.hpp"
+#include "src/platform/os/pages.hpp"
 #include "src/runtime/mem/ledger.hpp"
 
 namespace gufo::ext {
@@ -139,7 +140,9 @@ HostMemorySample SampleHostMemory() {
   sample.cgroup_available =
       CgroupAvailableBytes("/sys/fs/cgroup", membership_text.view(),
                            std::numeric_limits<std::uint64_t>::max());
-  sample.outstanding = mem::StateLedger::Process().OutstandingBytes();
+  sample.outstanding = platform::DevicePagesUseHostMemory()
+                           ? mem::StateLedger::Process().OutstandingBytes()
+                           : 0;
   return sample;
 }
 

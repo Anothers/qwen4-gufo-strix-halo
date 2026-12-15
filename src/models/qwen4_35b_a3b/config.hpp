@@ -27,6 +27,10 @@ struct Config {
   static constexpr std::uint32_t kMaxPleNgram = 3;
 
   std::uint32_t num_layers{0};      ///< Trunk layers (MTP block excluded).
+  std::uint32_t base_num_layers{0}; ///< Un-looped trunk layer count (40), or 0.
+  [[nodiscard]] std::uint32_t EffectiveBaseLayers() const noexcept {
+    return base_num_layers != 0 ? base_num_layers : num_layers;
+  }
   std::uint32_t num_layers_all{0};  ///< block_count, includes the MTP block.
   std::uint32_t hidden_size{0};     ///< n_embd, 2560.
   std::uint32_t vocab_size{0};      ///< 248320.
@@ -135,7 +139,7 @@ struct Config {
   /// PLE/SSM parameters are intentionally excluded: the draft is full
   /// attention.
   [[nodiscard]] bool MtpMatches(const Config& trunk) const noexcept {
-    return nextn_layers == 1 && num_layers == trunk.num_layers &&
+    return nextn_layers == 1 && num_layers == trunk.EffectiveBaseLayers() &&
            hidden_size == trunk.hidden_size &&
            context_length == trunk.context_length && rms_eps == trunk.rms_eps &&
            hc_count == trunk.hc_count && hc_low_rank == trunk.hc_low_rank &&
@@ -166,7 +170,7 @@ struct Config {
         ple_ok(160)) {
       return ModelProfile::kQwen4;
     }
-    if (num_layers == 40 && hidden_size == 2048 && hc_low_rank == 256 &&
+    if (EffectiveBaseLayers() == 40 && hidden_size == 2048 && hc_low_rank == 256 &&
         num_heads == 16 && ssm_num_v_heads == 32 && num_experts == 256 &&
         num_experts_used == 8 && expert_ff == 512 && shared_expert_ff == 512 &&
         ple_ok(128)) {

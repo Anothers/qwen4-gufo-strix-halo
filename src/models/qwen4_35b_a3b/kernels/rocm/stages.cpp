@@ -120,8 +120,9 @@ bool DefaultStages::LinearAttention(const StageContext& ctx,
 }
 
 bool DefaultStages::MoeDefersEpilogue(const StageContext& ctx) const {
-  return impl_->executor->WmmaExperts(LayerAccess::Device(ctx.layer),
-                                      ctx.n_tokens);
+  const auto& layer = LayerAccess::Device(ctx.layer);
+  return impl_->executor->WmmaExperts(layer, ctx.n_tokens) ||
+         impl_->executor->CanUseHipBlasLtMoe(layer, ctx.n_tokens);
 }
 
 bool DefaultStages::MoeFfn(const StageContext& ctx, const MoeRouting& routing,

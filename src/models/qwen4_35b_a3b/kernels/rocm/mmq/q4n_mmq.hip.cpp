@@ -358,7 +358,7 @@ static int moe_vector_projection(int weight_type, const void* W,
                                  const void* X_q8 = nullptr) {
   constexpr const char* tag = "q4n_mmq_moe_vec";
   const auto type = static_cast<ggml_type>(weight_type);
-  if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
+  if (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q6_K &&
       type != GGML_TYPE_Q5_1 && type != GGML_TYPE_Q8_0) {
     fprintf(stderr, "%s: unsupported weight type %d\n", tag, weight_type);
     return -1;
@@ -388,7 +388,7 @@ static int moe_vector_projection(int weight_type, const void* W,
                                  ? MMVQ_MAX_ROUTED_BATCH
                                  : MMVQ_MAX_BATCH_SIZE;
   if (gated && (n_tokens > max_gated_rows || n_expert_used > 32 ||
-                (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K &&
+                (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q6_K &&
                  type != GGML_TYPE_Q8_0))) {
     fprintf(stderr,
             "%s: gated vector exceeds its format's row or expert limit\n",
@@ -408,10 +408,15 @@ static int moe_vector_projection(int weight_type, const void* W,
       (size_t)n_tokens * ne10_padded * sizeof(block_q8_1) / QK8_1;
   // The down projection's slot rows are quantized in expert order, so the
   // slots that share an expert read its weights in the same block.
+  static const bool q4k_down_coalesced = [] {
+    const char* v = std::getenv("GUFO_QWEN4_Q4K_DOWN_COALESCED");
+    return v == nullptr || v[0] != '0';
+  }();
   const bool by_expert =
       !gated && !W_b && !X_q8 &&
       (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q8_0 ||
-       type == GGML_TYPE_Q5_K) &&
+       type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+       (q4k_down_coalesced && type == GGML_TYPE_Q4_K)) &&
       (K == 640 || K == 512) && n_expert_used == 1 && n_tokens > 1;
   // Over MMVQ_MAX_BATCH_SIZE tokens, gate/up keeps two counters (multi- and
   // single-token expert groups) and room for every slot in each list.
@@ -559,6 +564,25 @@ extern "C" int q4n_mmq_q4_K_sketch_vec_preq(
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
 
+extern "C" int q4n_mmq_q4_K_sketch_batch_preq(
+    const void* codes, const void* scales, const float* row_scales,
+    const void* W, const void* X_q8, float* out_f32, uint32_t* counters, int M,
+    int N, int K, float margin, hipStream_t stream) {
+  if (!codes || !scales || !row_scales || !W || !X_q8 || !out_f32 ||
+      !counters || M <= 0 || N <= 0 || N > 8 || K <= 0 || K % QK_K != 0 ||
+      K > 3072) {
+    fprintf(stderr,
+            "q4n_mmq_q4_K_sketch_batch_preq: bad arguments M=%d N=%d K=%d\n", M,
+            N, K);
+    return -1;
+  }
+  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
+  mul_mat_vec_q4k_sketch_batch_dispatch(
+      codes, scales, row_scales, W, static_cast<const block_q8_1*>(X_q8),
+      out_f32, counters, K, M, N, input_stride, margin, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
 extern "C" int q4n_mmq_moe_gated_vec(int weight_type, const void* gate,
                                      const void* up, const float* x,
                                      const int32_t* ids, float* out, int m,
@@ -603,6 +627,15 @@ extern "C" int q4n_mmq_q5_1_moe_raw(
         int M, int K, int n_tokens, int n_experts, int n_expert_used,
         hipStream_t stream) {
     return q4n_mmq_moe_impl<GGML_TYPE_Q5_1>("q4n_mmq_q5_1_moe_raw", W, X, ids, out, M, K,
+                                            n_tokens, n_experts, n_expert_used, stream,
+                                            nullptr, nullptr);
+}
+
+extern "C" int q4n_mmq_q6_K_moe_raw(
+        const void * W, const float * X, const int32_t * ids, float * out,
+        int M, int K, int n_tokens, int n_experts, int n_expert_used,
+        hipStream_t stream) {
+    return q4n_mmq_moe_impl<GGML_TYPE_Q6_K>("q4n_mmq_q6_K_moe_raw", W, X, ids, out, M, K,
                                             n_tokens, n_experts, n_expert_used, stream,
                                             nullptr, nullptr);
 }
@@ -781,5 +814,7 @@ template void mul_mat_q_case<GGML_TYPE_Q4_K>(
 template void mul_mat_q_case<GGML_TYPE_Q5_1>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q5_K>(
+    ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+template void mul_mat_q_case<GGML_TYPE_Q6_K>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 } // namespace q4n_mmq

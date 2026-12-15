@@ -123,6 +123,9 @@ public:
   Session& operator=(const Session&) = delete;
 
   [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
+  [[nodiscard]] const float* mtp_t1_hidden() const noexcept {
+    return mtp_.t1_hidden;
+  }
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   [[nodiscard]] std::uint32_t max_context() const noexcept {
     return max_context_;
@@ -193,6 +196,7 @@ private:
     std::uint32_t mtp_blocks;    ///< complete predictor indexer blocks
     std::uint32_t gdn_keep;      ///< kept rows of a pending rollback, or 0
     GdnChainWords gdn_chain;     ///< the fused route's chained state
+    TreeTopologyWords tree{};    ///< K9.4 kVecBatch<=8 UBTree topology
   };
   struct MtpState {
     __half* k_cache{nullptr};
@@ -201,6 +205,7 @@ private:
     __half* block_k{nullptr};
     std::uint32_t blocks{0};
     float* h{nullptr};  ///< [hc_dim] wide residual handed to the next draft
+    float* t1_hidden{nullptr};  ///< [hidden_size] pre-lm_head h_MTP for DMTP
     float* target_hidden{nullptr};  ///< last max_speculative trunk rows
     std::uint32_t position{0};
     bool residual_valid{false};
@@ -245,6 +250,65 @@ private:
   /// history, or 0. MaterializeGdn() applies both.
   mutable std::uint32_t chain_start_{0};
   mutable std::uint32_t chain_rows_{0};
+  mutable int echolock_burst_{1};
+  mutable bool echolock_halted_{false};
+  mutable bool echolock_p2_synced_{false};
+  mutable float echolock_sr_clean_{1.0f};
+  mutable float echolock_exit_cos_{0.0f};
+ public:
+  [[nodiscard]] bool echolock_halted() const noexcept { return echolock_halted_; }
+  [[nodiscard]] float echolock_sr_clean() const noexcept { return echolock_sr_clean_; }
+  [[nodiscard]] float echolock_exit_cos() const noexcept { return echolock_exit_cos_; }
+  void SetTreeTopology(const std::uint8_t* parents, const std::uint8_t* depths,
+                       std::uint32_t n) noexcept {
+    tree_active_ = (n >= 2 && n <= 8);
+    tree_words_host_ = {};
+    if (!tree_active_) return;
+    bool non_linear = false;
+    std::uint8_t mask[8]{};
+    mask[0] = 0x01u;
+    std::uint32_t pn = 0xFu;
+    std::uint32_t dn = 0u;
+    std::uint64_t am = 0x01ull;
+    for (std::uint32_t t = 1; t < n; ++t) {
+      const std::uint8_t p = parents[t];
+      const std::uint8_t d = depths[t];
+      if (p != t - 1) non_linear = true;
+      tree_parents_[t] = p;
+      mask[t] = static_cast<std::uint8_t>(mask[p] | (1u << t));
+      pn |= (static_cast<std::uint32_t>(p & 0xFu) << (4u * t));
+      dn |= (static_cast<std::uint32_t>(d & 0xFu) << (4u * t));
+      am |= (static_cast<std::uint64_t>(mask[t]) << (8u * t));
+    }
+    tree_parents_[0] = 0xFFu;
+    if (!non_linear) {
+      tree_active_ = false;
+      return;
+    }
+    tree_words_host_ = {1u, pn, dn, am};
+  }
+  void ClearTreeTopology() noexcept {
+    tree_active_ = false;
+    tree_words_host_ = {};
+  }
+  void ResetTransientDecodeState(int burst_lock = 1) noexcept {
+    gdn_pending_ = 0;
+    chain_rows_ = 0;
+    gdn_conv_pending_ = 0;
+    chain_spec_ = false;
+    echolock_burst_ = burst_lock > 1 ? burst_lock : 1;
+    echolock_halted_ = false;
+    echolock_p2_synced_ = false;
+    echolock_sr_clean_ = 1.0f;
+    echolock_exit_cos_ = 0.0f;
+    ClearTreeTopology();
+  }
+  [[nodiscard]] bool tree_active() const noexcept { return tree_active_; }
+ private:
+  bool tree_active_{false};
+  TreeTopologyWords tree_words_host_{};
+  std::array<std::uint8_t, 8> tree_parents_{};
+  mutable std::array<NgramHistory, 8> tree_ngrams_{};
   mutable std::uint32_t gdn_conv_pending_{0};
   /// The pending speculative batch chained its recurrent state.
   bool chain_spec_{false};
@@ -348,6 +412,8 @@ public:
     /// (DflashFeatures) at the inputs of these layers (the completed outputs
     /// of layers 5, 15, 25, 35 and 45); all zero: none.
     std::array<std::uint32_t, 5> dflash2_layers{};
+    /// DMTP: capture post_next_hc_mix FP32 s_.mixed (layers + hc_head) instead of HcMean(s_.res).
+    bool dflash2_post_next_hc_mix{false};
   };
 
   /// Target feature rows of the last pass (DFlash2): F16 [rows][5 x hidden],
@@ -476,12 +542,49 @@ public:
   /// prompt: once its own n-gram rows have arrived it starts reading the
   /// next chunk's, so that read overlaps this chunk's layers. The rows are
   /// used only if the next batch has exactly those tokens.
+  enum class InGraphVerify : std::uint8_t {
+    kNone = 0,
+    kGreedy = 1,
+    kSampled = 2,
+  };
+
   [[nodiscard]] bool Forward(
       Session& session, std::span<const std::int32_t> tokens,
       std::uint32_t n_logits, float* logits, ForwardMode mode,
       std::string* error_msg,
       std::span<PrefillCheckpoint* const> checkpoints = {},
-      std::span<const std::int32_t> next = {}) const;
+      std::span<const std::int32_t> next = {},
+      InGraphVerify in_graph_verify = InGraphVerify::kNone) const;
+
+  [[nodiscard]] bool InGraphVerifyReady(InGraphVerify mode) const noexcept {
+    if (mode == InGraphVerify::kGreedy) {
+      return ingraph_argmax_host_ != nullptr && ingraph_argmax_dev_ != nullptr;
+    }
+    if (mode == InGraphVerify::kSampled) {
+      return ingraph_candidates_host_ != nullptr &&
+             ingraph_candidates_dev_ != nullptr &&
+             verification_ids_ != nullptr && verification_scratch_ids_ != nullptr;
+    }
+    return false;
+  }
+  [[nodiscard]] std::span<const ArgmaxCandidate> InGraphGreedyResults(
+      std::uint32_t rows) const noexcept {
+    return ingraph_argmax_host_ != nullptr
+               ? std::span<const ArgmaxCandidate>(ingraph_argmax_host_, rows)
+               : std::span<const ArgmaxCandidate>{};
+  }
+  [[nodiscard]] std::span<const sampling::LogitCandidate> InGraphSampledRow(
+      std::uint32_t row) const noexcept {
+    return ingraph_candidates_host_ != nullptr
+               ? std::span<const sampling::LogitCandidate>(
+                     ingraph_candidates_host_ +
+                         static_cast<std::size_t>(row) * kMtpCandidates,
+                     kMtpCandidates)
+               : std::span<const sampling::LogitCandidate>{};
+  }
+  [[nodiscard]] std::uint64_t logits_gen() const noexcept {
+    return logits_gen_;
+  }
 
   /// Layer boundaries for splitting a prefill pass into at most `groups`
   /// groups of about equal depth, never before the PLE layer has read its
@@ -622,7 +725,13 @@ public:
   [[nodiscard]] bool GreedyMtpPredictions(
       std::span<ArgmaxCandidate> predictions,
       const sampling::SamplerState& sampler,
-      std::span<const std::int32_t> drafts, std::string* error_msg) const;
+      std::span<const std::int32_t> drafts, std::string* error_msg,
+      const std::uint8_t* tree_parents = nullptr) const;
+  [[nodiscard]] bool CommitTreePath(Session& session,
+                                    std::span<const std::uint32_t> win_rows,
+                                    std::uint32_t total_n,
+                                    std::string* error_msg,
+                                    bool copy_vlog = true) const;
   [[nodiscard]] static bool CanCompactMtpVerification(
       const sampling::SamplerState& sampler);
   /// Candidate spans remain valid until this executor next verifies a
@@ -630,7 +739,8 @@ public:
   [[nodiscard]] bool SampledMtpCandidates(
       std::span<std::span<const sampling::LogitCandidate>> rows,
       const sampling::SamplerState& sampler,
-      std::span<const std::int32_t> drafts, std::string* error_msg) const;
+      std::span<const std::int32_t> drafts, std::string* error_msg,
+      const std::uint8_t* tree_parents = nullptr) const;
 
   /// A session's complete context as one host byte payload: recurrent and
   /// PLE state, KV and indexer caches up to the position, and the draft
@@ -737,6 +847,7 @@ private:
     std::optional<Layer> mtp;
     gufo::mem::StateBufferId mtp_target_hidden{0};
     gufo::mem::StateBufferId mtp_h{0};
+    gufo::mem::StateBufferId mtp_t1_hidden{0};
     std::optional<gufo::mem::StateBufferId> mtp_draft_rows;
     gufo::mem::StateBufferId mtp_draft_ids{0};
   };
@@ -768,6 +879,21 @@ private:
                       std::uint32_t k) const;
   /// Forgets the producer-written Q8_1 rows (their sources are rewritten).
   void DropReadyQ8() const;
+  void ApplyLora(const DeviceTensor& w, const void* x, LoraFmt x_fmt,
+                 std::uint32_t x_stride, void* out, LoraFmt out_fmt,
+                 std::uint32_t out_stride, std::uint32_t n_tokens,
+                 void* out2 = nullptr, std::uint32_t out2_stride = 0,
+                 std::uint32_t split_row = 0) const;
+  void ApplyLoraF32(const DeviceTensor& w, const float* x, float* out,
+                    std::uint32_t n_tokens) const {
+    if (w.lora != nullptr) {
+      ApplyLora(w, x, LoraFmt::kF32, w.cols, out, LoraFmt::kF32, w.rows,
+                n_tokens);
+    }
+  }
+  void ApplyLoraGatedSwiglu(const DeviceTensor& gate, const DeviceTensor& up,
+                            const float* x, float* gate_out,
+                            const float* up_out, std::uint32_t n_tokens) const;
   bool Dense(const DeviceTensor& w, const Q8Input& q, float* out,
              std::string* error_msg) const;
   bool Dense(const DeviceTensor& w, const float* x, float* out,
@@ -907,7 +1033,23 @@ private:
   /// Whether MoeExperts takes the routed F16 WMMA route, whose epilogue the
   /// following combine absorbs (see Moe).
   bool WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  bool CanUseHipBlasLtMoe(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  bool CanUseHipBlasLtSharedExpert(const DeviceLayer& l,
+                                   std::uint32_t n_tokens) const;
+  bool CanUseHipBlasLtGdnIn(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  bool CanUseHipBlasLtSsmOut(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  bool CanUseHipBlasLtAttnQkv(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  bool CanUseHipBlasLtAttnOut(const DeviceLayer& l, std::uint32_t n_tokens) const;
+  bool CanUseHipBlasLtSmallF32(const DeviceTensor& w,
+                               std::uint32_t n_tokens) const;
   /// Runs routed experts after the router and shared expert are ready.
+  bool EnsureDenseBlasLtScratch(std::size_t w_elems, std::size_t out_elems,
+                                std::string* error_msg) const;
+  bool DenseBlasLtF16(const DeviceTensor& w, const float* x, float* out,
+                      std::uint32_t n_tokens, std::string* error_msg) const;
+  bool EnsureMoeBlasLtScratch(std::string* error_msg) const;
+  bool MoeExpertsBlasLt(const DeviceLayer& l, const float* x, float* out,
+                        std::uint32_t n_tokens, std::string* error_msg) const;
   bool MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   std::uint32_t n_tokens, std::string* error_msg) const;
   bool MoeBatch(const DeviceLayer& l, const float* x, float* out,
@@ -926,7 +1068,8 @@ private:
   /// read), the prefix rows near the argmax are exact and the rest come
   /// from DeviceModel::draft_sketch().
   bool DraftLogits(const Session& session, const float* x, float* logits,
-                   bool sketch, std::string* error_msg) const;
+                   bool sketch, std::string* error_msg,
+                   float margin = 10.0F) const;
   /// Selects the greedy token or compact candidates from MTP draft logits.
   /// With `draft`, the logits come from that session's small head and the
   /// returned IDs are remapped to token IDs.
@@ -943,7 +1086,8 @@ private:
                    std::uint32_t first_layer, std::uint32_t end_layer,
                    std::string* error_msg,
                    std::span<PrefillCheckpoint* const> checkpoints = {},
-                   bool embeddings_ready = false) const;
+                   bool embeddings_ready = false,
+                   InGraphVerify in_graph_verify = InGraphVerify::kNone) const;
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
@@ -957,7 +1101,7 @@ private:
   /// The host-side dispatch state a pass advances. A pass that is executed
   /// and then recorded again must restore it first (Run).
   [[nodiscard]] auto DispatchState() const {
-    return std::tie(moe_pending_, defer_residual_, res_deferred_,
+    return std::tie(moe_pending_, moe_indexed_, shexp_out_half_, block_out_half_, xn_q8_skipped_, res_bf16_, defer_residual_, res_deferred_,
                     shexp_half_ready_, q8t_src_, q8t_rows_, q8t_cols_,
                     half_src_, half_rows_, half_cols_, half_bf16_, xn_half_,
                     inject_parts_, inject_fused_, q8_slot_, xn_q8_ready_,
@@ -1001,7 +1145,7 @@ private:
       return {};
     const auto il = static_cast<std::size_t>(&s - gdn_layers_);
     return {gdn_keep_, gdn_table_ + il, gdn_table_ + config().num_layers + il,
-            gdn_chain_, gdn_chain_ != nullptr ? s.ring : nullptr};
+            gdn_chain_, gdn_chain_ != nullptr ? s.ring : nullptr, tree_words_};
   }
   [[nodiscard]] bool UploadRollbackTable(Session& session,
                                          std::string* error_msg) const;
@@ -1073,6 +1217,15 @@ private:
   hipEvent_t counts_ready_{nullptr};
   hipblasHandle_t blas_{nullptr};
   std::unique_ptr<BlasLt> blaslt_;
+  mutable __half* moe_w_buf_[2]{nullptr, nullptr};
+  mutable std::size_t moe_w_buf_elems_{0};
+  mutable hipEvent_t moe_deq_done_[2]{nullptr, nullptr};
+  mutable hipEvent_t moe_gemm_done_[2]{nullptr, nullptr};
+  mutable bool moe_blaslt_tuned_{false};
+  mutable __half* dense_w_buf_{nullptr};
+  mutable std::size_t dense_w_buf_elems_{0};
+  mutable __half* dense_out_buf_{nullptr};
+  mutable std::size_t dense_out_buf_elems_{0};
 
   // Scratch, sized for max_batch tokens. Names follow reference.cpp.
   struct Scratch {
@@ -1162,10 +1315,42 @@ private:
     std::int32_t* mtp_token;
     /// Expert IDs (all zero) of the Q4_K draft head's rows.
     std::int32_t* draft_head_ids;
+    std::int32_t* dense_q4k_iota = nullptr;
+    std::int32_t* dense_q4k_tiles = nullptr;
+    std::int32_t* dense_q4k_bounds = nullptr;
     std::uint32_t* mtp_ids;
     std::uint32_t* mtp_scratch_ids;
     float* mtp_scores;
+    float* loop_anchor;
+    float* loop_s_prev;
+    float* loop_s0;
+    float* lora_mid;
+    float* lora_mid_side;
+    float* loop_mid;
+    float* tree_ple_hist_before;
+    float* tree_ple_in;
   };
+  mutable TreeCompactArgs* tree_compact_host_{nullptr};
+  mutable TreeCompactArgs* tree_compact_dev_{nullptr};
+  mutable const TreeTopologyWords* tree_words_{nullptr};
+  mutable bool echolock_skip_pass2_{false};
+  mutable bool prompt_split_active_{false};
+  mutable std::vector<_Float16> dump_head_hid_;
+ public:
+  [[nodiscard]] const std::vector<_Float16>& dump_head_hid() const noexcept {
+    return dump_head_hid_;
+  }
+  [[nodiscard]] int EchoLockBurstLock() const noexcept {
+    return (model_ != nullptr && model_->loop_adapter() != nullptr)
+               ? model_->loop_adapter()->echolock_burst_lock
+               : 1;
+  }
+ private:
+  [[nodiscard]] bool ApplyLoopBeforeLayer(std::uint32_t il, const Scratch& sc,
+                                          std::uint32_t rows,
+                                          bool halt_t2,
+                                          bool record_echolock,
+                                          std::string* error_msg) const;
   mutable Scratch s_{};
   /// Carves the buffers with a row per pass token for `rows` rows with
   /// `allocate`; the other fields of `scratch` stay as they are.
@@ -1248,7 +1433,8 @@ private:
   /// others all rows.
   void CaptureDflash(std::uint32_t il, const float* res, std::uint32_t n,
                      bool wide,
-                     std::span<PrefillCheckpoint* const> checkpoints) const;
+                     std::span<PrefillCheckpoint* const> checkpoints,
+                     bool from_mixed = false) const;
   /// Compact sampled candidates of a wide verification's rows.
   mutable std::vector<std::vector<sampling::LogitCandidate>> wide_candidates_;
   bool EnsureWideSegments(std::uint32_t segments, std::string* error) const;
@@ -1281,9 +1467,24 @@ private:
   /// Reused only after the preceding forward has drained its stream.
   mutable hip::HostAllocations host_allocations_;
   float* host_emb_{nullptr};
+  bool ple_vram_{false};
+  std::uint8_t* ple_table_dev_{nullptr};
+  int ple_table_kind_{0};
+  std::uint32_t* ple_rows_host_{nullptr};
+  std::uint32_t* ple_rows_dev_{nullptr};
   mutable std::vector<std::uint32_t> host_rows_;
   mutable std::vector<NgramGatherOwner> ngram_owners_;
   mutable bool ple_pending_{false};
+  mutable bool verify_stream_pending_{false};
+  ArgmaxCandidate* mtp_argmax_host_{nullptr};
+  ArgmaxCandidate* ingraph_argmax_host_{nullptr};
+  ArgmaxCandidate* ingraph_argmax_dev_{nullptr};
+  sampling::LogitCandidate* ingraph_candidates_host_{nullptr};
+  sampling::LogitCandidate* ingraph_candidates_dev_{nullptr};
+  mutable std::uint64_t logits_gen_{0};
+  sampling::TokenPenalty* verify_penalties_host_{nullptr};
+  std::size_t verify_penalties_host_cap_{0};
+  bool DrainPendingVerify(std::string* error_msg) const;
   /// The rows a prefill chunk reads are a pure function of its tokens and
   /// the n-gram history before them, so prefetched rows are claimed only by
   /// a batch with that history whose tokens extend, or are extended by, the
@@ -1323,6 +1524,11 @@ private:
   bool wide_mixer_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.
   mutable bool moe_pending_{false};
+  mutable bool moe_indexed_{false};
+  mutable HcRow shexp_out_half_{HcRow::F32};
+  mutable HcRow block_out_half_{HcRow::F32};
+  mutable bool xn_q8_skipped_{false};
+  mutable bool res_bf16_{false};
   /// Set around a decode pass's Moe whose combine joins the next fused
   /// mixer (see ForwardBody): its F32 epilogue may then run in that launch.
   mutable bool moe_defer_ok_{false};

@@ -1,6 +1,126 @@
 #include "src/models/qwen4_35b_a3b/kernels/rocm/executor.hpp"
+#include <chrono>
+#include <cstdio>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+namespace {
+inline bool WinSpinEnabled() noexcept {
+  static const bool on = [] {
+    const char* e = std::getenv("GUFO_WIN_SPIN");
+    return e != nullptr && e[0] == '1';
+  }();
+  return on;
+}
+inline void ApplyWinSpinOnce() noexcept {
+  static const bool done = [] {
+    if (!WinSpinEnabled()) return false;
+#if defined(_WIN32)
+    if (HMODULE mm = ::LoadLibraryA("winmm.dll")) {
+      using Fn = unsigned int (__stdcall *)(unsigned int);
+      if (auto fn = reinterpret_cast<Fn>(::GetProcAddress(mm, "timeBeginPeriod"))) {
+        fn(1);
+      }
+    }
+#endif
+    hipError_t st = hipSetDeviceFlags(hipDeviceScheduleSpin);
+    std::fprintf(stderr, "[WIN_SPIN] timeBeginPeriod(1) + hipSetDeviceFlags(Spin) rc=%d\n", static_cast<int>(st));
+    return true;
+  }();
+  (void)done;
+}
+inline bool PhaseProfileEnabled() noexcept {
+  static const bool on = [] {
+    const char* e = std::getenv("GUFO_PHASE_PROFILE");
+    return e != nullptr && e[0] == '1';
+  }();
+  return on;
+}
+struct FwdProfileStats {
+  std::uint64_t calls{0};
+  std::uint64_t graph_hits{0};
+  std::uint64_t total_n{0};
+  double prefix_us{0}, ple_us{0}, body_us{0}, copy_us{0}, rb_us{0};
+  std::uint64_t rb_calls{0};
+  void DumpIfReady() {
+    if (calls > 0 && calls % 100 == 0) {
+      std::fprintf(stderr,
+          "[PHASE_EXEC] calls=%llu avg_n=%.2f graph_hit=%.1f%% | prefix=%.2fms wait_ple=%.2fms body=%.2fms logits_copy=%.2fms | fwd_sum=%.2fms | rb=%.2fms (n=%llu)\n",
+          (unsigned long long)calls, (double)total_n / calls,
+          100.0 * graph_hits / calls,
+          prefix_us / calls / 1000.0, ple_us / calls / 1000.0,
+          body_us / calls / 1000.0, copy_us / calls / 1000.0,
+          (prefix_us + ple_us + body_us + copy_us) / calls / 1000.0,
+          rb_calls ? (rb_us / rb_calls / 1000.0) : 0.0,
+          (unsigned long long)rb_calls);
+      std::fflush(stderr);
+    }
+  }
+};
+inline FwdProfileStats& GetFwdProf() { static FwdProfileStats s; return s; }
+inline bool OpProfEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("GUFO_OP_PROFILE");
+    return e != nullptr && std::string_view(e) != "0";
+  }();
+  return on;
+}
+struct OpProfStats {
+  enum Bucket { kPle = 0, kHcAttn, kGdn, kQsa, kHcFfn, kMoe, kCombine, kHcHead, kLmHead, kVerify, kCount };
+  double ms[kCount]{};
+  std::uint64_t calls = 0;
+  std::uint64_t total_n = 0;
+  std::uint64_t total_logits = 0;
+  hipEvent_t ev[2]{nullptr, nullptr};
+  void Init() {
+    if (!ev[0]) { (void)hipEventCreate(&ev[0]); (void)hipEventCreate(&ev[1]); }
+  }
+  void MarkStart(hipStream_t s) { Init(); (void)hipEventRecord(ev[0], s); }
+  void MarkEnd(Bucket b, hipStream_t s) {
+    (void)hipEventRecord(ev[1], s);
+    (void)hipEventSynchronize(ev[1]);
+    float dt = 0.0f;
+    (void)hipEventElapsedTime(&dt, ev[0], ev[1]);
+    ms[b] += dt;
+  }
+  double last_ms[kCount]{};
+  void Dump(std::uint32_t n, std::uint32_t n_logits) {
+    if (n >= 256) {
+      double dt[kCount]{}, tot = 0;
+      for (int i = 0; i < kCount; ++i) { dt[i] = ms[i] - last_ms[i]; tot += dt[i]; }
+      std::fprintf(stderr,
+          "[PP_OP_PROF] n=%u n_logits=%u | ple=%.1f hc_attn=%.1f gdn=%.1f qsa=%.1f hc_ffn=%.1f moe=%.1f comb=%.1f hc_head=%.1f lm_head=%.1f verify=%.1f | sum=%.1fms (%.0f tok/s)\n",
+          n, n_logits, dt[kPle], dt[kHcAttn], dt[kGdn], dt[kQsa], dt[kHcFfn],
+          dt[kMoe], dt[kCombine], dt[kHcHead], dt[kLmHead], dt[kVerify], tot, tot > 0 ? n / (tot / 1000.0) : 0.0);
+      std::fflush(stderr);
+    }
+    for (int i = 0; i < kCount; ++i) last_ms[i] = ms[i];
+    calls++; total_n += n; total_logits += n_logits;
+    if (calls == 20 || calls == 60 || calls % 100 == 0) {
+      double tot = 0;
+      for (int i = 0; i < kCount; ++i) tot += ms[i];
+      std::fprintf(stderr,
+          "[OP_PROF] calls=%llu avg_n=%.2f avg_logits=%.2f | ple=%.2f hc_attn=%.2f gdn=%.2f qsa=%.2f hc_ffn=%.2f moe=%.2f hc_head=%.2f lm_head=%.2f verify=%.2f | sum=%.2fms\n",
+          (unsigned long long)calls, (double)total_n / calls, (double)total_logits / calls,
+          ms[kPle]/calls, ms[kHcAttn]/calls, ms[kGdn]/calls, ms[kQsa]/calls,
+          ms[kHcFfn]/calls, ms[kMoe]/calls, ms[kHcHead]/calls, ms[kLmHead]/calls,
+          ms[kVerify]/calls, tot/calls);
+      std::fflush(stderr);
+    }
+  }
+};
+inline OpProfStats& GetOpProf() { static OpProfStats s; return s; }
+}  // namespace
 
 #include <algorithm>
+#include <cstdio>
+#include <filesystem>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -29,6 +149,10 @@
 #include "q4n_mmq.h"
 #include "src/models/qwen4_35b_a3b/kernels/rocm/dflash2.hpp"
 #include "src/models/qwen4_35b_a3b/kernels/rocm/kernels.hpp"
+
+extern "C" int q4_shared_native_pair(const void* gate, const void* up,
+                                      const void* q, float* gate_out,
+                                      float* up_out, int tokens, hipStream_t st);
 
 namespace gufo::models::qwen4_35b_a3b::rocm {
 namespace {
@@ -77,6 +201,8 @@ T* Alloc(std::vector<void*>& allocations, std::size_t count,
 }
 
 WeightType SmallType(GgmlType type) {
+  if (type == GgmlType::kIQ4_NL)
+    return WeightType::kIQ4_NL;
   switch (type) {
     case GgmlType::kBF16:
       return WeightType::kBF16;
@@ -182,6 +308,7 @@ constexpr std::size_t kMixNextBytes = std::size_t{1} << 20;
 /// argmax lay at most 5.9 below the largest sketch logit; a row outside the
 /// margin only changes a draft, never verified text.
 constexpr float kDraftSketchMargin = 10.0F;
+constexpr float kDraftSketchSampledMargin = 12.0F;
 /// Most routed slots HcMixQ8Fused sums as the MoE epilogue (kFusedMoeSlots).
 constexpr std::uint32_t kFusedMoeEpilogueSlots = 16;
 std::size_t WeightBytes(const DeviceTensor& w);
@@ -966,16 +1093,7 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
 }
 
 void Session::Reset(bool reuse_mtp) {
-  // Reset leaves append-only rows intact. Preserve them at the first write
-  // that would overwrite them, allowing cancellation to resume by rewind.
-  // Scratch is overwritten by the next verification. Retaining its stable
-  // addresses also retains the graphs; freeing it at every cache reassignment
-  // makes later MTP requests allocate and record those shapes again. Its full
-  // bound is already included in speculative SessionBytes and AllocatedBytes.
-  gdn_pending_ = 0;
-  chain_rows_ = 0;
-  gdn_conv_pending_ = 0;
-  chain_spec_ = false;
+  ResetTransientDecodeState(owner_ ? owner_->EchoLockBurstLock() : 1);
   if (!reuse_mtp || !mtp_enabled_)
     TrimRollback(0);
   snapshot_lineage_.reset();
@@ -1008,7 +1126,17 @@ void Session::Reset(bool reuse_mtp) {
   }
 }
 
+bool Executor::DrainPendingVerify(std::string* error_msg) const {
+  if (!verify_stream_pending_) return true;
+  verify_stream_pending_ = false;
+  return Check(hipStreamSynchronize(stream_), "pending verify drain", error_msg);
+}
+
 Executor::~Executor() {
+  if (verify_stream_pending_) {
+    verify_stream_pending_ = false;
+    (void)hipStreamSynchronize(stream_);
+  }
   // Readers write pinned staging memory; drain them before freeing it,
   // including when a forward failed before reaching PLE.
   if (ple_pending_ || prefetch_.pending) {
@@ -1032,6 +1160,13 @@ Executor::~Executor() {
   if (counts_ready_ != nullptr) {
     (void)hipEventDestroy(counts_ready_);
   }
+  for (int i = 0; i < 2; ++i) {
+    if (moe_deq_done_[i] != nullptr) (void)hipEventDestroy(moe_deq_done_[i]);
+    if (moe_gemm_done_[i] != nullptr) (void)hipEventDestroy(moe_gemm_done_[i]);
+    if (moe_w_buf_[i] != nullptr) (void)hipFree(moe_w_buf_[i]);
+  }
+  if (dense_w_buf_ != nullptr) (void)hipFree(dense_w_buf_);
+  if (dense_out_buf_ != nullptr) (void)hipFree(dense_out_buf_);
   for (hipEvent_t event :
        {side_start_, side_done_, prefetch_fork_, prefetch_done_}) {
     if (event != nullptr)
@@ -1050,6 +1185,8 @@ Executor::~Executor() {
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                                            NgramTable* ngram, Options options,
                                            std::string* error_msg) {
+  ApplyWinSpinOnce();
+
   std::unique_ptr<Executor> e(new Executor());
   e->model_ = &model;
   e->ngram_ = ngram;
@@ -1137,6 +1274,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (e->blaslt_ == nullptr) {
     return nullptr;
   }
+  if (!model.panels().empty()) {
+    auto* workspace = Alloc<__half>(
+        e->allocations_, pp::kScratchBytes / sizeof(__half), error_msg);
+    if (!workspace || !e->blaslt_->panels_.Bind(model.panels(), workspace)) {
+      AssignError(error_msg, "prefill panel workspace allocation failed");
+      return nullptr;
+    }
+  }
   if (MatrixRows(Tn)) {
     // The first indexer heuristic query also loads the library's code object.
     // Do that before readiness instead of leaving a ~100 ms GPU idle gap in
@@ -1151,6 +1296,24 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                 tensor->type == GgmlType::kBF16 ? HIP_R_16BF : HIP_R_16F,
                 tensor->rows, Tn, tensor->cols, error_msg)) {
           return nullptr;
+        }
+      }
+    }
+    // Pre-tune zero-workspace hipBLASLt F32-output plans for wide prefill
+    // (router, ssm_alpha_beta, indexer_k, indexer_q) so requests incur zero
+    // runtime tuning stall and avoid slow default heuristic algo0 / OwnF16.
+    for (const auto& layer : model.layers()) {
+      for (const auto* tensor : {&layer.router, &layer.ssm_alpha_beta,
+                                 &layer.indexer_k, &layer.indexer_q}) {
+        if (!tensor->empty() &&
+            (tensor->type == GgmlType::kBF16 ||
+             tensor->type == GgmlType::kF16)) {
+          const hipDataType dt =
+              tensor->type == GgmlType::kBF16 ? HIP_R_16BF : HIP_R_16F;
+          for (int bn : {1024, 4096, 16384}) {
+            e->blaslt_->TuneF32Shape(dt, static_cast<int>(tensor->rows), bn,
+                                     static_cast<int>(tensor->cols));
+          }
         }
       }
     }
@@ -1207,24 +1370,115 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     // allocation or upload. Its address stays fixed for graph replay; the
     // next-chunk prefetch uses separate storage until this forward finishes.
     // Both scratch sets share it, so it holds the widest pass.
-    void* pinned = nullptr;
-    if (!Check(e->host_allocations_.Allocate(
-                   &pinned, T * c.PleEmbeddingDim() * sizeof(float),
-                   hipHostMallocMapped | hipHostMallocCoherent),
-               "pinned n-gram buffer", error_msg)) {
-      return nullptr;
-    }
-    e->host_emb_ = static_cast<float*>(pinned);
-    if (!Check(hipHostGetDevicePointer(reinterpret_cast<void**>(&s.ple_emb),
-                                       pinned, 0),
-               "mapped n-gram buffer", error_msg)) {
-      return nullptr;
-    }
     e->host_rows_.resize(T * c.ple_heads);
-    if (ngram)
-      ngram->ReserveGather(T * c.ple_heads);
+    const char* ple_vram_env = std::getenv("GUFO_QWEN4_PLE_VRAM");
+    const bool want_ple_vram =
+        ple_vram_env != nullptr && std::string_view(ple_vram_env) != "0";
+    bool loaded_vram = false;
+    if (want_ple_vram && ngram != nullptr && !ngram->HasCustomDecoder() &&
+        (ngram->Type() == core::GgmlType::kIQ4_NL ||
+         ngram->Type() == core::GgmlType::kQ8_0 ||
+         ngram->Type() == core::GgmlType::kBF16)) {
+      const std::uint64_t total_bytes =
+          ngram->Rows() * static_cast<std::uint64_t>(ngram->RowBytes());
+      std::size_t free_mem = 0, total_mem = 0;
+      const bool mem_ok =
+          (hipMemGetInfo(&free_mem, &total_mem) == hipSuccess) &&
+          (free_mem > total_bytes + (4ULL << 30));
+      if (mem_ok) {
+        std::uint8_t* dev_tbl = nullptr;
+        if (hipMalloc(reinterpret_cast<void**>(&dev_tbl), total_bytes) == hipSuccess) {
+          const auto t0 = std::chrono::steady_clock::now();
+          constexpr std::size_t kChunk = 64ULL << 20;
+          void* stage = nullptr;
+          bool copy_ok = (hipHostMalloc(&stage, kChunk, hipHostMallocDefault) == hipSuccess);
+          std::uint64_t off = 0;
+          while (copy_ok && off < total_bytes) {
+            const std::size_t sz =
+                static_cast<std::size_t>(std::min<std::uint64_t>(kChunk, total_bytes - off));
+            if (!ngram->ReadRawRange(off, stage, sz) ||
+                hipMemcpy(dev_tbl + off, stage, sz, hipMemcpyHostToDevice) != hipSuccess) {
+              copy_ok = false;
+              break;
+            }
+            off += sz;
+          }
+          if (stage != nullptr) (void)hipHostFree(stage);
+          if (copy_ok) {
+            void* rows_pin = nullptr;
+            if (Check(e->host_allocations_.Allocate(
+                          &rows_pin, T * c.ple_heads * sizeof(std::uint32_t),
+                          hipHostMallocMapped | hipHostMallocCoherent),
+                      "pinned ple rows", error_msg) &&
+                Check(hipHostGetDevicePointer(
+                          reinterpret_cast<void**>(&e->ple_rows_dev_), rows_pin, 0),
+                      "mapped ple rows", error_msg)) {
+              a.push_back(dev_tbl);
+              e->ple_table_dev_ = dev_tbl;
+              e->ple_table_kind_ =
+                  ngram->Type() == core::GgmlType::kIQ4_NL ? 0
+                  : ngram->Type() == core::GgmlType::kQ8_0 ? 1
+                                                           : 2;
+              e->ple_rows_host_ = static_cast<std::uint32_t*>(rows_pin);
+              s.ple_emb = f32(T * c.PleEmbeddingDim());
+              e->ple_vram_ = true;
+              loaded_vram = true;
+              ngram->ReleaseHostResources();
+              const double ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+              std::fprintf(stderr,
+                           "[PLE_VRAM] Loaded %.2f GiB (%llu rows) into GPU VRAM in %.0f ms\n",
+                           static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
+                           static_cast<unsigned long long>(ngram->Rows()), ms);
+            } else {
+              (void)hipFree(dev_tbl);
+            }
+          } else {
+            (void)hipFree(dev_tbl);
+          }
+        }
+      } else {
+        std::fprintf(stderr,
+                     "[PLE_VRAM] Skipped: need %.2f GiB + 4 GiB margin, free=%.2f GiB\n",
+                     static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
+                     static_cast<double>(free_mem) / (1024.0 * 1024.0 * 1024.0));
+      }
+    }
+    if (!loaded_vram) {
+      void* pinned = nullptr;
+      if (!Check(e->host_allocations_.Allocate(
+                     &pinned, T * c.PleEmbeddingDim() * sizeof(float),
+                     hipHostMallocMapped | hipHostMallocCoherent),
+                 "pinned n-gram buffer", error_msg)) {
+        return nullptr;
+      }
+      e->host_emb_ = static_cast<float*>(pinned);
+      if (!Check(hipHostGetDevicePointer(reinterpret_cast<void**>(&s.ple_emb),
+                                         pinned, 0),
+                 "mapped n-gram buffer", error_msg)) {
+        return nullptr;
+      }
+      if (ngram)
+        ngram->ReserveGather(T * c.ple_heads);
+    }
   }
   s.expert_counts = Alloc<std::uint32_t>(a, c.num_experts, error_msg);
+  {
+    void* tc_pin = nullptr;
+    if (!Check(e->host_allocations_.Allocate(
+                   &tc_pin, sizeof(TreeCompactArgs),
+                   hipHostMallocMapped | hipHostMallocCoherent),
+               "pinned tree compact args", error_msg)) {
+      return nullptr;
+    }
+    e->tree_compact_host_ = static_cast<TreeCompactArgs*>(tc_pin);
+    if (!Check(hipHostGetDevicePointer(
+                   reinterpret_cast<void**>(&e->tree_compact_dev_), tc_pin, 0),
+               "mapped tree compact args", error_msg)) {
+      return nullptr;
+    }
+  }
   s.routed_bounds = Alloc<std::int32_t>(a, c.num_experts + 1, error_msg);
   s.routed_cursors = Alloc<std::int32_t>(a, c.num_experts, error_msg);
   // Buffers with a row per pass token, whole at the narrow width.
@@ -1276,11 +1530,36 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
+  // Native Q4_K output and dense projections also run on the target-only
+  // path. The one-expert indices are zeros, even when there is no drafter.
+  {
+    const auto ids = std::max<std::size_t>(kDraftHeadRows, T);
+    s.draft_head_ids = Alloc<std::int32_t>(a, ids, error_msg);
+    s.dense_q4k_iota = Alloc<std::int32_t>(a, T, error_msg);
+    const std::size_t tiles = (T + 15) / 16 + 1;
+    s.dense_q4k_tiles = Alloc<std::int32_t>(a, tiles, error_msg);
+    s.dense_q4k_bounds = Alloc<std::int32_t>(a, 2, error_msg);
+    if (!s.draft_head_ids || !s.dense_q4k_iota || !s.dense_q4k_tiles ||
+        !s.dense_q4k_bounds)
+      return nullptr;
+    std::vector<std::int32_t> row(T), offsets(tiles);
+    for (std::size_t j = 0; j < T; ++j)
+      row[j] = static_cast<std::int32_t>(j);
+    for (std::size_t j = 0; j < tiles; ++j)
+      offsets[j] = static_cast<std::int32_t>(j << 16);
+    if (!Check(hipMemcpy(s.dense_q4k_iota, row.data(), T * sizeof(std::int32_t),
+                         hipMemcpyHostToDevice),
+               "dense Q4_K row map", error_msg) ||
+        !Check(hipMemcpy(s.dense_q4k_tiles, offsets.data(),
+                         tiles * sizeof(std::int32_t), hipMemcpyHostToDevice),
+               "dense Q4_K tile map", error_msg))
+      return nullptr;
+  }
   if (model.has_mtp() || e->dflash2()) {
-    s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
+    s.mtp_argmax = Alloc<ArgmaxCandidate>(
+        a, std::max<std::size_t>(kArgmaxParts, 8 * 16), error_msg);
     // The draft token and its confidence (float bits), one host transfer.
     s.mtp_token = Alloc<std::int32_t>(a, 2, error_msg);
-    s.draft_head_ids = Alloc<std::int32_t>(a, kDraftHeadRows, error_msg);
     const auto candidate_ids = std::max<std::size_t>(
         MtpCandidateWorkspaceSize(c.vocab_size),
         e->options_.max_speculative * kArgmaxParts *
@@ -1301,7 +1580,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     std::construct_at(e->mtp_candidates_host_);
     e->mtp_candidates_host_->size =
         std::min<std::size_t>(c.vocab_size, kMtpCandidates);
-    const auto rows = std::min<std::size_t>(7, e->options_.max_speculative - 1);
+    const auto rows = std::min<std::size_t>(8, e->options_.max_speculative);
     if (rows != 0) {
       e->verification_ids_ = Alloc<std::uint32_t>(
           a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
@@ -1328,6 +1607,43 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         return nullptr;
       e->verification_penalty_capacity_ = rows * kCompactPenaltyLimit;
       e->verification_penalty_host_.reserve(e->verification_penalty_capacity_);
+      void* argmax_pin = nullptr;
+      void* pen_pin = nullptr;
+      if (Check(e->host_allocations_.Allocate(
+                    &argmax_pin, 8 * sizeof(ArgmaxCandidate)),
+                "pinned mtp argmax", error_msg) &&
+          Check(e->host_allocations_.Allocate(
+                    &pen_pin, e->verification_penalty_capacity_ *
+                                  sizeof(sampling::TokenPenalty)),
+                "pinned verify penalties", error_msg)) {
+        e->mtp_argmax_host_ = static_cast<ArgmaxCandidate*>(argmax_pin);
+        e->verify_penalties_host_ =
+            static_cast<sampling::TokenPenalty*>(pen_pin);
+        e->verify_penalties_host_cap_ = e->verification_penalty_capacity_;
+      }
+      void* ig_argmax_pin = nullptr;
+      void* ig_cand_pin = nullptr;
+      if (Check(e->host_allocations_.Allocate(
+                    &ig_argmax_pin, 8 * sizeof(ArgmaxCandidate),
+                    hipHostMallocMapped | hipHostMallocCoherent),
+                "mapped ingraph argmax", error_msg) &&
+          Check(hipHostGetDevicePointer(
+                    reinterpret_cast<void**>(&e->ingraph_argmax_dev_),
+                    ig_argmax_pin, 0),
+                "mapped ingraph argmax dev", error_msg) &&
+          Check(e->host_allocations_.Allocate(
+                    &ig_cand_pin,
+                    8 * kMtpCandidates * sizeof(sampling::LogitCandidate),
+                    hipHostMallocMapped | hipHostMallocCoherent),
+                "mapped ingraph candidates", error_msg) &&
+          Check(hipHostGetDevicePointer(
+                    reinterpret_cast<void**>(&e->ingraph_candidates_dev_),
+                    ig_cand_pin, 0),
+                "mapped ingraph candidates dev", error_msg)) {
+        e->ingraph_argmax_host_ = static_cast<ArgmaxCandidate*>(ig_argmax_pin);
+        e->ingraph_candidates_host_ =
+            static_cast<sampling::LogitCandidate*>(ig_cand_pin);
+      }
     }
   }
   for (void* p : a) {
@@ -1389,6 +1705,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   // the shared-expert overlap; where those cost more than the overlap saves
   // (issue #1107), the prefetch would too.
   e->decode_prefetch_ = e->decode_overlap_;
+  if (e->scratch_arena_ != nullptr && e->options_.max_batch > e->narrow_batch_) {
+    (void)e->AcquireWidePasses();
+  }
   return e;
 }
 
@@ -1556,6 +1875,20 @@ bool Executor::CarveRowScratch(
   s.shexp_out = f32(T * hidden);
   s.shexp_half =
       static_cast<__half*>(bytes(T * c.shared_expert_ff * sizeof(__half)));
+  if (model.loop_adapter() != nullptr) {
+    s.loop_anchor = f32(T * hc_dim);
+    s.loop_s_prev = f32(T * hc_dim);
+    s.loop_s0 = f32(T * hc_dim);
+    s.loop_mid = f32(T * LoopAdapter::kMidFloatsPerRow);
+  }
+  if (model.lora_adapter() != nullptr) {
+    s.lora_mid = f32(T * LoraAdapter::kScratchRankCap);
+    s.lora_mid_side = f32(T * LoraAdapter::kScratchRankCap);
+  }
+  if (c.ple_layer >= 0) {
+    s.tree_ple_hist_before = f32(static_cast<std::size_t>(c.PleConvHistory()) * hc_dim);
+    s.tree_ple_in = f32(kVecBatch * hc_dim);
+  }
   if (model.has_mtp()) {
     // The trunk's kept rows are session-owned. Its transient residual and
     // mixer buffers are free while MTP constructs its input. The split
@@ -1595,7 +1928,11 @@ void Executor::ReleaseWidePasses() const {
   // Nothing reads the wide set once the pass that used it returned: only
   // the shared pinned n-gram buffer outlives it, for the next prefetch.
   // Unmapping waits for in-flight GPU work (10-15 ms measured).
-  if (!scratch_arena_ || !scratch_arena_->transient_mapped() ||
+  static const bool keep_wide = [] {
+    const char* v = std::getenv("GUFO_KEEP_WIDE_SCRATCH");
+    return v == nullptr || v[0] != '0';
+  }();
+  if (keep_wide || !scratch_arena_ || !scratch_arena_->transient_mapped() ||
       wide_pass_running_)
     return;
   scratch_arena_->ReleaseTransient();
@@ -1723,6 +2060,7 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
     s->mtp_.index_k = state.data<float>(ids.index_k);
     s->mtp_.block_k = state.data<__half>(ids.block_k);
     s->mtp_.h = state.data<float>(layout.mtp_h);
+    s->mtp_.t1_hidden = state.data<float>(layout.mtp_t1_hidden);
     s->mtp_kv_regions_.push_back(state.region(ids.k));
     s->mtp_kv_regions_.push_back(state.region(ids.v));
     s->mtp_pooled_regions_.push_back(state.region(ids.block_k));
@@ -1804,22 +2142,18 @@ DeviceTensor Executor::DraftTable(const Session& session) const noexcept {
 
 bool Executor::DraftLogits(const Session& session, const float* x,
                            float* logits, bool use_sketch,
-                           std::string* error_msg) const {
+                           std::string* error_msg, float margin) const {
   const auto& prefix = model_->draft_output();
   const auto& sketch = model_->draft_sketch();
-  if (use_sketch && sketch.codes != nullptr && prefix.type == GgmlType::kQ4_K &&
-      prefix.format_state == nullptr) {
-    // Exact logits for the rows that can hold the argmax, sketch logits for
-    // the rest (DeviceModel::SetDraftVocab): the argmax is the dense head's,
-    // and the confidence gate sums sketch terms for the tail (0.2% of
-    // measured gate decisions differed from the dense head's).
+  if (use_sketch && sketch.codes != nullptr && sketch.rows >= prefix.rows &&
+      prefix.type == GgmlType::kQ4_K && prefix.format_state == nullptr) {
     Q8Input q;
     if (!Quantize(x, 1, prefix.cols, &q, error_msg))
       return false;
     if (q4n_mmq_q4_K_sketch_vec_preq(
             sketch.codes, sketch.scales, sketch.row_scales, prefix.data, q.data,
             logits, sketch.counters, static_cast<int>(prefix.rows),
-            static_cast<int>(prefix.cols), kDraftSketchMargin, stream_) != 0) {
+            static_cast<int>(prefix.cols), margin, stream_) != 0) {
       AssignError(error_msg, "Q4_K draft head sketch failed");
       return false;
     }
@@ -2090,7 +2424,7 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
     layout.ple_history = state.Fixed(std::size_t{c.PleConvHistory()} *
                                      c.HcDim() * sizeof(float));
   layout.control = state.Fixed(sizeof(Session::Control));
-  if (mode == core::SessionMode::kSpeculative) {
+  if (mode == core::SessionMode::kSpeculative && has_mtp()) {
     // Wide copy verification keeps every verified trunk hidden row for the
     // draft catch-up (target_hidden); h is the draft block's own row.
     layout.mtp_target_hidden = state.Fixed(
@@ -2098,6 +2432,8 @@ Executor::SessionStateLayout Executor::DeclareSessionState(
         c.HcDim() * sizeof(float));
     layout.mtp = attention();
     layout.mtp_h = state.Fixed(std::size_t{c.HcDim()} * sizeof(float));
+    layout.mtp_t1_hidden =
+        state.Fixed(std::size_t{c.hidden_size} * sizeof(float));
     if (!model_->draft_output().empty()) {
       layout.mtp_draft_rows =
           state.Fixed(std::size_t{speculative::kDraftVocabExtraRows} *
@@ -2334,8 +2670,52 @@ void Executor::AdoptYarnFactor(Session& s, float factor) {
   UseYarn(s);
 }
 
+void Executor::ApplyLora(const DeviceTensor& w, const void* x, LoraFmt x_fmt,
+                         std::uint32_t x_stride, void* out, LoraFmt out_fmt,
+                         std::uint32_t out_stride, std::uint32_t n_tokens,
+                         void* out2, std::uint32_t out2_stride,
+                         std::uint32_t split_row) const {
+  if (w.lora == nullptr || w.lora->empty() || n_tokens == 0) return;
+  float* mid = (stream_ == side_stream_) ? s_.lora_mid_side : s_.lora_mid;
+  hipblasHandle_t blas = (!capturing_ && stream_ != side_stream_) ? blas_ : nullptr;
+  ApplyLoraBinding(*w.lora, x, x_fmt, x_stride, out, out_fmt, out_stride,
+                   n_tokens, mid, scratch_rows_ * LoraAdapter::kScratchRankCap,
+                   stream_, out2, out2_stride, split_row, blas);
+}
+
+void Executor::ApplyLoraGatedSwiglu(const DeviceTensor& gate,
+                                    const DeviceTensor& up, const float* x,
+                                    float* gate_out, const float* up_out,
+                                    std::uint32_t n_tokens) const {
+  if (n_tokens == 0) return;
+  if (gate.lora != nullptr && !gate.lora->empty() && up.lora != nullptr &&
+      !up.lora->empty() && gate.rows == up.rows && gate.cols == up.cols) {
+    float* mid = (stream_ == side_stream_) ? s_.lora_mid_side : s_.lora_mid;
+    ApplyLoraGatedSwigluF32(*gate.lora, *up.lora, x, gate.cols, gate_out,
+                            up_out, gate.rows, n_tokens, mid,
+                            scratch_rows_ * LoraAdapter::kScratchRankCap,
+                            stream_);
+    return;
+  }
+  ApplyLoraF32(gate, x, gate_out, n_tokens);
+  ApplyLoraF32(up, x, const_cast<float*>(up_out), n_tokens);
+  Swiglu(gate_out, up_out, static_cast<std::size_t>(n_tokens) * up.rows,
+         stream_);
+}
+
 bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
                      std::string* error_msg) const {
+  if (!MatrixRows(q.n) && w.q4k_data != nullptr && q.data != nullptr &&
+      w.cols == q.k && w.cols % 256 == 0) {
+    if (q4n_mmq_q4_K_dense_vec_preq(
+            w.q4k_data, q.data, out, static_cast<int>(w.rows),
+            static_cast<int>(q.n), static_cast<int>(w.cols), stream_) != 0) {
+      AssignError(error_msg, "Q4_K shadow GEMV failed");
+      return false;
+    }
+    ApplyLoraF32(w, q.x, out, q.n);
+    return true;
+  }
   if (w.type == GgmlType::kQ8_0 && q.data != nullptr) {
     if (w.cols != q.k) {
       AssignError(error_msg, "quantized input width mismatch");
@@ -2347,6 +2727,7 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
       AssignError(error_msg, "Q8_0 GEMV failed");
       return false;
     }
+    ApplyLoraF32(w, q.x, out, q.n);
     return true;
   }
   return Dense(w, q.x, out, q.n, error_msg);
@@ -2358,9 +2739,34 @@ bool Executor::GatedDense(const DeviceTensor& up, const DeviceTensor& gate,
                           std::string* error_msg) const {
   // Decode and verification use the same fused projections and activation.
   // A different SwiGLU rounding can change later activation quantization.
-  if (!MatrixRows(n_tokens) && up.type == GgmlType::kQ8_0 &&
-      gate.type == GgmlType::kQ8_0 && up.rows == gate.rows &&
-      up.cols == gate.cols) {
+  if (!MatrixRows(n_tokens) && up.q4k_data != nullptr &&
+      gate.q4k_data != nullptr && up.rows == gate.rows &&
+      up.cols == gate.cols && up.cols % 256 == 0) {
+    Q8Input xq;
+    if (!Quantize(x, n_tokens, up.cols, &xq, error_msg)) {
+      return false;
+    }
+    // Gate and up share the same activation and have distinct destinations.
+    // Keep ApplyLoraGatedSwiglu after both projections in the original order.
+    const bool paired = up.rows == 512 && up.cols == 2048 &&
+                        n_tokens >= 1 && n_tokens <= 8 && xq.data != nullptr;
+    const bool failed = paired
+        ? q4_shared_native_pair(gate.q4k_data, up.q4k_data, xq.data, out,
+                                s_.shexp_gate, n_tokens, stream_) != 0
+        : (q4n_mmq_q4_K_dense_vec_preq(gate.q4k_data, xq.data, out, gate.rows,
+                                       n_tokens, gate.cols, stream_) != 0 ||
+           q4n_mmq_q4_K_dense_vec_preq(up.q4k_data, xq.data, s_.shexp_gate,
+                                       up.rows, n_tokens, up.cols, stream_) != 0);
+    if (failed) {
+      AssignError(error_msg, "gated Q4_K shadow GEMV failed");
+      return false;
+    }
+    ApplyLoraGatedSwiglu(gate, up, x, out, s_.shexp_gate, n_tokens);
+    return true;
+  }
+  if (!MatrixRows(n_tokens) && up.lora == nullptr && gate.lora == nullptr &&
+      up.type == GgmlType::kQ8_0 && gate.type == GgmlType::kQ8_0 &&
+      up.rows == gate.rows && up.cols == gate.cols) {
     Q8Input xq;
     if (!Quantize(x, n_tokens, up.cols, &xq, error_msg)) {
       return false;
@@ -2461,6 +2867,144 @@ bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
   return true;
 }
 
+namespace {
+
+bool HipBlasLtDenseEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_HIPBLASLT_DENSE");
+    return v != nullptr && v[0] == '1';
+  }();
+  return enabled;
+}
+
+bool Bf16ResEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_BF16_RES");
+    return v == nullptr || v[0] != '0';
+  }();
+  return enabled;
+}
+
+bool HipBlasLtDenseQ8Enabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_HIPBLASLT_DENSE_Q8");
+    return v == nullptr || v[0] != '0';
+  }();
+  return enabled;
+}
+
+bool HipBlasLtSelectEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_HIPBLASLT_SELECT");
+    return v != nullptr && v[0] == '1';
+  }();
+  return enabled;
+}
+
+}  // namespace
+
+namespace {
+std::size_t QuantRowBytes(GgmlType t, std::size_t cols) {
+  if (t == GgmlType::kQ4_K) return (cols / 256) * 144;
+  if (t == GgmlType::kQ5_K) return (cols / 256) * 176;
+  if (t == GgmlType::kQ6_K) return (cols / 256) * 210;
+  if (t == GgmlType::kQ8_0) return (cols / 32) * 34;
+  return 0;
+}
+}  // namespace
+
+bool Executor::EnsureDenseBlasLtScratch(std::size_t w_elems,
+                                        std::size_t out_elems,
+                                        std::string* error_msg) const {
+  if (w_elems > dense_w_buf_elems_) {
+    if (dense_w_buf_ != nullptr) {
+      (void)hipFree(dense_w_buf_);
+      dense_w_buf_ = nullptr;
+      dense_w_buf_elems_ = 0;
+    }
+    const std::size_t alloc_w = std::max<std::size_t>(w_elems, 12288ULL * 2048ULL);
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&dense_w_buf_),
+                         alloc_w * sizeof(__half)),
+               "Dense BlasLt weight scratch", error_msg)) {
+      return false;
+    }
+    dense_w_buf_elems_ = alloc_w;
+  }
+  if (out_elems > 0 && out_elems > dense_out_buf_elems_) {
+    if (dense_out_buf_ != nullptr) {
+      (void)hipFree(dense_out_buf_);
+      dense_out_buf_ = nullptr;
+      dense_out_buf_elems_ = 0;
+    }
+    const std::size_t alloc_o = std::max<std::size_t>(out_elems, 4096ULL * 12288ULL);
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&dense_out_buf_),
+                         alloc_o * sizeof(__half)),
+               "Dense BlasLt output scratch", error_msg)) {
+      return false;
+    }
+    dense_out_buf_elems_ = alloc_o;
+  }
+  return true;
+}
+
+bool Executor::DenseBlasLtF16(const DeviceTensor& w, const float* x, float* out,
+                              std::uint32_t n_tokens,
+                              std::string* error_msg) const {
+  constexpr std::uint32_t kChunkRows = 4096;
+  const std::uint32_t chunk = std::min(kChunkRows, n_tokens);
+  const bool has_f16_cache = (w.f16_merged_data != nullptr);
+  const std::size_t w_elems =
+      has_f16_cache ? 0U : static_cast<std::size_t>(w.rows) * w.cols;
+  const std::size_t out_elems = static_cast<std::size_t>(chunk) * w.rows;
+  if (!EnsureDenseBlasLtScratch(w_elems, out_elems, error_msg)) return false;
+
+  const __half* w_f16 = static_cast<const __half*>(w.f16_merged_data);
+  bool lora_merged = true;
+  if (!has_f16_cache) {
+    if (!DequantRowsToF16(w.data, static_cast<int>(w.type), dense_w_buf_,
+                          w.rows, w.cols, stream_)) {
+      AssignError(error_msg, "Dense F16 dequant failed");
+      return false;
+    }
+    lora_merged =
+        (w.lora == nullptr) ||
+        MergeLoraIntoF16Weight(*w.lora, dense_w_buf_, 0, w.rows, w.cols, blas_);
+    w_f16 = dense_w_buf_;
+  }
+
+  const bool whole_cached =
+      (half_src_ == x && half_rows_ == n_tokens && half_cols_ == w.cols &&
+       !half_bf16_);
+
+  for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += kChunkRows) {
+    const std::uint32_t rows = std::min(kChunkRows, n_tokens - r0);
+    const int bn = BlasLt::BucketF16N(static_cast<int>(rows));
+    blaslt_->TuneF16Shape(static_cast<int>(w.rows), bn, static_cast<int>(w.cols));
+    const __half* x_h = nullptr;
+    if (whole_cached) {
+      x_h = static_cast<const __half*>(s_.x_half) +
+            static_cast<std::size_t>(r0) * w.cols;
+    } else {
+      const float* src = x + static_cast<std::size_t>(r0) * w.cols;
+      PrepareHalfInput(src, rows, w.cols);
+      x_h = static_cast<const __half*>(s_.x_half);
+    }
+    if (!blaslt_->GemmF16(w_f16, x_h, dense_out_buf_,
+                          static_cast<int>(w.rows), static_cast<int>(rows),
+                          static_cast<int>(w.cols), error_msg)) {
+      return false;
+    }
+    WidenF16ToF32(dense_out_buf_, out + static_cast<std::size_t>(r0) * w.rows,
+                  static_cast<std::size_t>(rows) * w.rows, stream_);
+    if (!lora_merged) {
+      ApplyLora(w, x_h, LoraFmt::kF16, w.cols,
+                out + static_cast<std::size_t>(r0) * w.rows, LoraFmt::kF32,
+                w.rows, rows);
+    }
+  }
+  return true;
+}
+
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
                      std::uint32_t n_tokens, std::string* error_msg) const {
   if (w.format_state != nullptr) [[unlikely]] {
@@ -2468,29 +3012,82 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   }
   if (&w == &model_->output() && !model_->output_q6k().empty())
     return HeadQ6K(x, out, n_tokens, error_msg);
+  if (&w == &model_->output() && !model_->output_q4k().empty())
+    return Dense(model_->output_q4k(), x, out, n_tokens, error_msg);
+  if (!MatrixRows(n_tokens) && w.q4k_data != nullptr && w.cols % 256 == 0)
+    return Dense(w.AsQ4K(), x, out, n_tokens, error_msg);
+  if (!capturing_ && stream_ != side_stream_ && blaslt_ != nullptr &&
+      w.rows >= 512 && w.rows <= 16384 && w.cols >= 512 &&
+      ((w.f16_merged_data != nullptr && prefill_phase && n_tokens >= 512) ||
+       (HipBlasLtDenseEnabled() && n_tokens >= 512 &&
+        w.cols <= model_->max_half_cols() &&
+        ((w.type == GgmlType::kQ4_K && w.cols % 256 == 0) ||
+         (HipBlasLtDenseQ8Enabled() && w.type == GgmlType::kQ8_0 &&
+          w.cols % 32 == 0))))) {
+    return DenseBlasLtF16(w, x, out, n_tokens, error_msg);
+  }
   if (w.type == GgmlType::kQ4_K) {
-    // The draft head (DeviceModel::SetDraftVocab): use the dense Q4_K decode
-    // kernel at decode widths.
-    if (n_tokens <= kVecBatch && w.cols % 256 == 0) {
+    // Use the pre-quantized dense Q4_K decode kernel across all decode widths
+    // (mul_mat_vec_q4k_dense_dispatch supports N=1..8). Only enter outside
+    // MatrixRows (decode/verify) so Quantize() populates q.data.
+    if (!MatrixRows(n_tokens) && n_tokens <= kVecBatch && w.cols % 256 == 0) {
       Q8Input q;
       if (!Quantize(x, n_tokens, w.cols, &q, error_msg))
         return false;
-      if (q4n_mmq_q4_K_dense_vec_preq(w.data, q.data, out,
-                                      static_cast<int>(w.rows),
-                                      static_cast<int>(n_tokens),
-                                      static_cast<int>(w.cols), stream_) != 0) {
-        AssignError(error_msg, "Q4_K draft head projection failed");
-        return false;
+      if (q.data != nullptr) {
+        if (q4n_mmq_q4_K_dense_vec_preq(w.data, q.data, out,
+                                        static_cast<int>(w.rows),
+                                        static_cast<int>(n_tokens),
+                                        static_cast<int>(w.cols), stream_) != 0) {
+          AssignError(error_msg, "Q4_K draft head projection failed");
+          return false;
+        }
+        ApplyLoraF32(w, x, out, n_tokens);
+        return true;
       }
-      return true;
     }
-    if (n_tokens > kDraftHeadRows || s_.draft_head_ids == nullptr ||
-        q4n_mmq_moe_vec(static_cast<int>(GgmlType::kQ4_K), w.data, x,
-                        s_.draft_head_ids, out, static_cast<int>(w.rows),
-                        static_cast<int>(w.cols), static_cast<int>(n_tokens), 1,
-                        1, stream_) != 0) {
-      AssignError(error_msg, "Q4_K draft head projection failed");
+    if (s_.draft_head_ids == nullptr) {
+      AssignError(error_msg, "Q4_K dense projection missing zero ids");
       return false;
+    }
+    const std::uint32_t piece = std::max<std::uint32_t>(kDraftHeadRows, scratch_rows_);
+    for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += piece) {
+      const std::uint32_t rows = std::min(piece, n_tokens - r0);
+      const float* src = x + static_cast<std::size_t>(r0) * w.cols;
+      float* dst = out + static_cast<std::size_t>(r0) * w.rows;
+      bool used_half = false;
+      if (rows > kVecBatch && w.cols % 256 == 0 && s_.dense_q4k_iota != nullptr &&
+          w.cols <= model_->max_half_cols()) {
+        PrepareHalfInput(src, rows, w.cols);
+        if (!DenseQ4KF16Gemm(w.data, static_cast<const __half*>(s_.x_half), dst,
+                             rows, w.rows, w.cols, s_.dense_q4k_tiles,
+                             s_.dense_q4k_bounds, s_.dense_q4k_iota, stream_)) {
+          AssignError(error_msg, "Q4_K F16 WMMA dense projection failed");
+          return false;
+        }
+        used_half = true;
+      } else {
+        const int rc = rows <= kVecBatch && w.cols % 256 == 0
+            ? q4n_mmq_moe_vec(static_cast<int>(GgmlType::kQ4_K), w.data, src,
+                              s_.draft_head_ids, dst, static_cast<int>(w.rows),
+                              static_cast<int>(w.cols), static_cast<int>(rows), 1,
+                              1, stream_)
+            : q4n_mmq_q4_K_moe_raw(w.data, src, s_.draft_head_ids, dst,
+                                   static_cast<int>(w.rows), static_cast<int>(w.cols),
+                                   static_cast<int>(rows), 1, 1, stream_);
+        if (rc != 0) {
+          AssignError(error_msg, "Q4_K dense projection failed");
+          return false;
+        }
+      }
+      if (w.lora != nullptr) {
+        if (used_half) {
+          ApplyLora(w, s_.x_half, LoraFmt::kF16, w.cols, dst, LoraFmt::kF32,
+                    w.rows, rows);
+        } else {
+          ApplyLoraF32(w, src, dst, rows);
+        }
+      }
     }
     return true;
   }
@@ -2520,6 +3117,11 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
           AssignError(error_msg, "dense F16 GEMM failed");
           return false;
         }
+        if (w.lora != nullptr) {
+          ApplyLora(w, s_.x_half, LoraFmt::kF16, w.cols,
+                    out + static_cast<std::size_t>(r0) * w.rows, LoraFmt::kF32,
+                    w.rows, rows);
+        }
         continue;
       }
       if (!(q8t_src_ == src && q8t_rows_ == rows && q8t_cols_ == w.cols)) {
@@ -2534,12 +3136,14 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
         AssignError(error_msg, "W8A8 GEMM failed");
         return false;
       }
+      ApplyLoraF32(w, src, out + static_cast<std::size_t>(r0) * w.rows, rows);
     }
     return true;
   }
   if (!MatrixRows(n_tokens)) {
     SmallGemm(w.data, SmallType(w.type), x, out, n_tokens, w.rows, w.cols,
               stream_);
+    ApplyLoraF32(w, x, out, n_tokens);
     return true;
   }
   // Wide batches of the unquantized projections (router, alpha/beta,
@@ -2548,6 +3152,21 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   const int k = static_cast<int>(w.cols);
   const int n = static_cast<int>(n_tokens);
   if (w.type == GgmlType::kF32) {
+    if (CanUseHipBlasLtSmallF32(w, n_tokens) &&
+        EnsureMoeBlasLtScratch(error_msg)) {
+      NarrowActivations(w.f32(), moe_w_buf_[0], false,
+                        static_cast<std::size_t>(m) * k, stream_);
+      PrepareHalfInput(x, n_tokens, w.cols);
+      if (!blaslt_->Gemm(moe_w_buf_[0], s_.x_half, out, HIP_R_16F, m, n, k,
+                         error_msg)) {
+        return false;
+      }
+      if (w.lora != nullptr) {
+        ApplyLora(w, s_.x_half, LoraFmt::kF16, w.cols, out, LoraFmt::kF32,
+                  w.rows, n_tokens);
+      }
+      return true;
+    }
     const float alpha = 1.0F;
     const float beta = 0.0F;
     if (hipblasSgemm(blas_, HIPBLAS_OP_T, HIPBLAS_OP_N, m, n, k, &alpha,
@@ -2556,6 +3175,7 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
       AssignError(error_msg, "hipBLAS GEMM failed");
       return false;
     }
+    ApplyLoraF32(w, x, out, n_tokens);
     return true;
   }
   const bool bf16 = w.type == GgmlType::kBF16;
@@ -2569,7 +3189,14 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
     half_cols_ = w.cols;
     half_bf16_ = bf16;
   }
-  return blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg);
+  if (!blaslt_->Gemm(w.data, s_.x_half, out, type, m, n, k, error_msg)) {
+    return false;
+  }
+  if (w.lora != nullptr) {
+    ApplyLora(w, s_.x_half, bf16 ? LoraFmt::kBF16 : LoraFmt::kF16, w.cols, out,
+              LoraFmt::kF32, w.rows, n_tokens);
+  }
+  return true;
 }
 
 void Executor::RoutedHints(const DeviceTensor& w,
@@ -2696,6 +3323,9 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
       case GgmlType::kQ5_K:
         rc = q4n_mmq_q5_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
         break;
+      case GgmlType::kQ6_K:
+        rc = q4n_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
+        break;
       case GgmlType::kQ5_1:
         rc = q4n_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
         break;
@@ -2730,7 +3360,7 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
                           a.cols == b.cols && a.experts == b.experts;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
-       a.type == GgmlType::kQ8_0)) {
+       a.type == GgmlType::kQ6_K || a.type == GgmlType::kQ8_0)) {
     // The shared expert quantized the same rows (or their producer did).
     const void* ready = ReadyQ8(x, n_tokens, a.cols);
     if ((ready != nullptr
@@ -2802,6 +3432,8 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
          m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank;
 }
 
+static bool HcF16DownEnabled();
+
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, const DeviceMixer* next) const {
   const Config& c = config();
@@ -2817,56 +3449,110 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   // separate activation pass for the projection.
   xn_half_ = wide_mixer_ && MatrixRows(n_tokens) && gamma != nullptr;
   xn_q8_ready_ = {};  // s_.xn is rewritten (or left stale) below
+  const bool skip_xn_q8 =
+      xn_half_ && HcF16DownEnabled() && !capturing_ && n_tokens >= 512 &&
+      n_tokens <= options_.max_batch && blaslt_ != nullptr &&
+      c.hc_count == 4 && c.hidden_size % 64 == 0 && c.hc_low_rank % 64 == 0 &&
+      c.hidden_size <= model_->max_half_cols() && next != nullptr &&
+      next->down.type == GgmlType::kQ8_0 && next->down.rows == c.hc_low_rank &&
+      next->up.type == GgmlType::kQ8_0 && next->up.rows == c.HcDim() &&
+      next->up.cols == c.hc_low_rank;
+  xn_q8_skipped_ = false;
   // The next mixer's inject pass reads only the F16 norm written here.
   const float* fused_inject = xn_half_ && n_tokens >= 96 ? inject_w : nullptr;
   const bool defer = defer_residual_;
   defer_residual_ = false;
   const bool deferred = res_deferred_;
   res_deferred_ = false;
+  const auto block_half = std::exchange(block_out_half_, HcRow::F32);
   if (moe_pending_) {
     // The MoE epilogue was deferred to this combine (see Moe), and with it
     // the previous combine's residual update when that was deferred too.
     moe_pending_ = false;
+    const bool moe_indexed = std::exchange(moe_indexed_, false);
+    const auto shexp_half = std::exchange(shexp_out_half_, HcRow::F32);
     const auto* down = reinterpret_cast<const __half*>(s_.down_e);
     const float* fused_w = deferred ? fused_inject : nullptr;
     if (wide_mixer_ && MatrixRows(n_tokens) &&
         HcCombineMoeF16(
             res, down, s_.weights, s_.shexp_out, s_.router + c.num_experts,
             c.num_experts + 1, c.num_experts_used, s_.inject, inject_parts_,
-            gamma, s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
-            c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
-            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w)) {
+            gamma, s_.xn_half, skip_xn_q8 ? nullptr : s_.xn_q8t, n_tokens,
+            c.hidden_size, c.hc_count, c.rms_eps, stream_,
+            deferred ? s_.block_out : nullptr,
+            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
+            moe_indexed ? s_.rows_slot : nullptr, shexp_half, res_bf16_,
+            deferred ? block_half : HcRow::F32)) {
       inject_fused_ = fused_w;
+      xn_q8_skipped_ = skip_xn_q8;
       return;
+    }
+    if (shexp_half != HcRow::F32) {
+      const std::size_t elems = static_cast<std::size_t>(n_tokens) * c.hidden_size;
+      auto* tmp = reinterpret_cast<std::uint16_t*>(s_.gate_e);
+      (void)hipMemcpyAsync(tmp, s_.shexp_out, elems * sizeof(std::uint16_t),
+                           hipMemcpyDeviceToDevice, stream_);
+      if (shexp_half == HcRow::F16)
+        WidenF16ToF32(reinterpret_cast<const __half*>(tmp), s_.shexp_out, elems, stream_);
+      else
+        WidenBf16ToF32(tmp, s_.shexp_out, elems, stream_);
     }
     if (deferred) {
       HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens, c.hidden_size,
-                      stream_);
+                      stream_, res_bf16_, block_half);
     }
-    MoeEpilogueVec4F16(down, s_.weights, s_.shexp_out,
-                       s_.router + c.num_experts, c.num_experts + 1,
-                       s_.block_out, n_tokens, c.num_experts_used,
-                       c.hidden_size, stream_);
-  }
-  if (deferred) {
+    if (moe_indexed) {
+      MoeEpilogueIndexedVec4F16(down, s_.rows_slot, s_.weights, s_.shexp_out,
+                                s_.router + c.num_experts, c.num_experts + 1,
+                                s_.block_out, n_tokens, c.num_experts_used,
+                                c.hidden_size, stream_);
+    } else {
+      MoeEpilogueVec4F16(down, s_.weights, s_.shexp_out,
+                         s_.router + c.num_experts, c.num_experts + 1,
+                         s_.block_out, n_tokens, c.num_experts_used,
+                         c.hidden_size, stream_);
+    }
+  } else if (deferred) {
     // Only a fused MoE combine follows a deferring one; settle the update
     // before anything else reads the residual.
     HcApplyDeferred(res, s_.block_out, s_.hc_defer_w, n_tokens, c.hidden_size,
-                    stream_);
+                    stream_, res_bf16_, block_half);
   }
   if (xn_half_) {
     // The FFN combine that follows rereads this block output (42 MB at
     // 4,096 tokens) instead of this combine writing the residual and the
     // next reading it back (168 MB each).
     const bool defer_now = defer && c.hc_count == 4;
-    res_deferred_ =
-        HcCombineF16(res, s_.block_out, s_.inject, inject_parts_, gamma,
-                     s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
-                     c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr,
-                     s_.inject, defer_now ? fused_inject : nullptr);
-    if (res_deferred_)
+    const auto cur_block_half = deferred ? HcRow::F32 : block_half;
+    res_deferred_ = HcCombineF16(
+        res, s_.block_out, s_.inject, inject_parts_, gamma, s_.xn_half,
+        skip_xn_q8 ? nullptr : s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
+        c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr, s_.inject,
+        defer_now ? fused_inject : nullptr, res_bf16_, cur_block_half);
+    if (res_deferred_) {
       inject_fused_ = fused_inject;
+      block_out_half_ = cur_block_half;
+    }
+    xn_q8_skipped_ = skip_xn_q8;
     return;
+  }
+  if (!deferred && block_half != HcRow::F32) {
+    const std::size_t elems = static_cast<std::size_t>(n_tokens) * c.hidden_size;
+    auto* tmp = reinterpret_cast<std::uint16_t*>(s_.xn);
+    (void)hipMemcpyAsync(tmp, s_.block_out, elems * sizeof(std::uint16_t),
+                         hipMemcpyDeviceToDevice, stream_);
+    if (block_half == HcRow::F16)
+      WidenF16ToF32(reinterpret_cast<const __half*>(tmp), s_.block_out, elems, stream_);
+    else
+      WidenBf16ToF32(tmp, s_.block_out, elems, stream_);
+  }
+  if (res_bf16_) {
+    const std::size_t elems = static_cast<std::size_t>(n_tokens) * c.HcDim();
+    (void)hipMemcpyAsync(s_.xn, res, elems * sizeof(std::uint16_t),
+                         hipMemcpyDeviceToDevice, stream_);
+    WidenBf16ToF32(reinterpret_cast<const std::uint16_t*>(s_.xn), res, elems,
+                   stream_);
+    res_bf16_ = false;
   }
   // A decode batch's next mixer quantizes xn for its down projection: the
   // combine writes those rows as well, or joins that mixer's single launch.
@@ -2927,9 +3613,21 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
           c.rms_eps,
           1.0F / static_cast<float>(c.hc_count)};
       if (mix_next_ != nullptr && !mix_next_->empty()) {
-        mix.next = mix_next_->data;
-        mix.next_bytes =
-            std::min(kMixNextBytes, WeightBytes(*mix_next_)) / 16 * 16;
+        // Decode reads the native Q4_K projection in Dense(), while
+        // the wide pass may use another representation of this matrix.
+        // Keep the producer and consumer on the same read-only weights.
+        const auto& next = *mix_next_;
+        if (!MatrixRows(n_tokens) && next.q4k_data != nullptr &&
+            next.format_state == nullptr && next.cols == 2048 &&
+            (next.rows == 12288 || next.rows == 9216)) {
+          constexpr std::size_t kBytes = std::size_t{512} << 10;
+          const auto total = std::size_t{next.rows} * (next.cols / 256) * 144;
+          mix.next = next.q4k_data;
+          mix.next_bytes = std::min(kBytes, total) / 16 * 16;
+        } else {
+          mix.next = next.data;
+          mix.next_bytes = std::min(kMixNextBytes, WeightBytes(next)) / 16 * 16;
+        }
       }
       if (p.moe) {
         mix.moe_out = s_.down_e;
@@ -2964,6 +3662,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   if (!normed) {
     xn_half_ = false;
     xn_q8_ready_ = {};
+    xn_q8_skipped_ = false;
     RmsNormRows(res, m.norm.f32(), s_.xn, n_tokens, c.HcDim(), c.hc_count,
                 c.rms_eps, stream_);
   }
@@ -2975,11 +3674,29 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       m.down.type == GgmlType::kQ8_0 && m.down.rows == c.hc_low_rank &&
       m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
+  const bool use_f16_hc_down = std::exchange(xn_q8_skipped_, false);
   if (fused_projection) {
     // The up projection writes x_half; keep its input in the gate buffer.
-    if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
-                       reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
-                       c.hc_low_rank, c.HcDim(), stream_)) {
+    if (use_f16_hc_down) {
+      if (!EnsureMoeBlasLtScratch(error_msg)) return false;
+      if (!DequantRowsToF16(m.down.data, static_cast<int>(m.down.type),
+                            moe_w_buf_[0], c.hc_low_rank, c.HcDim(), stream_)) {
+        AssignError(error_msg, "HC down F16 dequant failed");
+        return false;
+      }
+      auto* hc_gate_h = reinterpret_cast<__half*>(s_.hc_gate);
+      if (!blaslt_->GemmF16(moe_w_buf_[0], s_.xn_half, hc_gate_h,
+                            static_cast<int>(c.hc_low_rank),
+                            static_cast<int>(n_tokens),
+                            static_cast<int>(c.HcDim()), error_msg)) {
+        return false;
+      }
+      HcScaledSiluF16(hc_gate_h,
+                      static_cast<std::size_t>(n_tokens) * c.hc_low_rank,
+                      stream_);
+    } else if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
+                              reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
+                              c.hc_low_rank, c.HcDim(), stream_)) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
@@ -3037,13 +3754,19 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   half_src_ = nullptr;
   if (xn_half_) {
     if (fused_projection) {
+      __half* extra = n_tokens == 4096 && mix_next_ &&
+                              mix_next_->f16_merged_data && blaslt_ != nullptr
+                          ? blaslt_->panels_.PrepareMix(
+                                mix_next_->f16_merged_data,
+                                static_cast<const __half*>(s_.x_half), n_tokens)
+                          : nullptr;
       if (!HcMixF16Gemm(m.up.data, reinterpret_cast<const __half*>(s_.hc_gate),
                         s_.xn_half,
                         fused_inject && !inject_done ? m.inject.f32() : nullptr,
                         half_only || no_f32 ? nullptr : mixed,
                         static_cast<__half*>(s_.x_half),
                         half_only ? nullptr : s_.x_q8t, inject, n_tokens,
-                        c.hidden_size, c.hc_low_rank, stream_)) {
+                        c.hidden_size, c.hc_low_rank, stream_, extra)) {
         AssignError(error_msg, "fused HC projection failed");
         return false;
       }
@@ -3153,7 +3876,20 @@ bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
   }
   FinishPrefetch();
   // Only proper prefixes need snapshots; the full batch keeps its live state.
-  if (speculative) {
+  if (speculative && session.tree_active_ && n <= kVecBatch) {
+    const NgramHistory base_ng = session.ngram_;
+    for (std::uint32_t i = 0; i < n; ++i) {
+      NgramHistory cur = (i == 0) ? base_ng : session.tree_ngrams_[session.tree_parents_[i]];
+      HashNgramRows(c, cur, tokens.subspan(i, 1),
+                    std::span<std::uint32_t>(
+                        host_rows_.data() + i * c.ple_heads, c.ple_heads));
+      session.tree_ngrams_[i] = cur;
+      if (i + 1 < n) {
+        session.ngram_snapshots_[i] = cur;
+      }
+    }
+    session.ngram_ = session.tree_ngrams_[n - 1];
+  } else if (speculative) {
     for (std::uint32_t i = 0; i < n; ++i) {
       HashNgramRows(c, session.ngram_, tokens.subspan(i, 1),
                     std::span<std::uint32_t>(
@@ -3165,6 +3901,14 @@ bool Executor::PleFetch(Session& session, std::span<const std::int32_t> tokens,
   } else {
     HashNgramRows(c, session.ngram_, tokens,
                   std::span<std::uint32_t>(host_rows_.data(), n * c.ple_heads));
+  }
+  if (ple_vram_) {
+    std::copy_n(host_rows_.data(), static_cast<std::size_t>(n) * c.ple_heads,
+                ple_rows_host_);
+    session.ngram_counters_.RecordVramHits(
+        static_cast<std::uint64_t>(n) * c.ple_heads);
+    ple_pending_ = false;
+    return true;
   }
   const NgramGatherOwner owner{n * c.ple_heads, &session.ngram_counters_};
   ple_pending_ = ngram_->StartRead(
@@ -3204,6 +3948,7 @@ bool Executor::WaitPle(std::string* error_msg) const {
 
 void Executor::PrefetchPle(const Session& session,
                            std::span<const std::int32_t> next) const {
+  if (ple_vram_) return;
   const Config& c = config();
   if (ple_pending_ || prefetch_.pending || next.empty() ||
       next.size() > options_.max_batch) {
@@ -3240,18 +3985,25 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
                    bool embeddings_ready,
                    std::span<PrefillCheckpoint* const> checkpoints) const {
   const Config& c = config();
-  if (!embeddings_ready && !WaitPle(error_msg)) {
-    return false;
-  }
-  if (!embeddings_ready && !prefetch_next_.empty()) {
-    // A decode between layer groups first finishes the table read in
-    // flight, so a pass that yields starts this one after its first decode
-    // round (RunLayerHook); it still has most of the pass to complete.
-    if (hook_ && prefill_phase) {
-      prefetch_deferred_ = true;
-    } else {
-      PrefetchPle(session, prefetch_next_);
-      prefetch_next_ = {};
+  if (ple_vram_) {
+    if (!embeddings_ready) {
+      PleGather(ple_table_dev_, ple_rows_dev_, s_.ple_emb, n * c.ple_heads,
+                c.ple_head_dim, ple_table_kind_, stream_);
+    }
+  } else {
+    if (!embeddings_ready && !WaitPle(error_msg)) {
+      return false;
+    }
+    if (!embeddings_ready && !prefetch_next_.empty()) {
+      // A decode between layer groups first finishes the table read in
+      // flight, so a pass that yields starts this one after its first decode
+      // round (RunLayerHook); it still has most of the pass to complete.
+      if (hook_ && prefill_phase) {
+        prefetch_deferred_ = true;
+      } else {
+        PrefetchPle(session, prefetch_next_);
+        prefetch_next_ = {};
+      }
     }
   }
   const std::uint32_t hc_dim = c.HcDim();
@@ -3273,10 +4025,14 @@ bool Executor::Ple(const DeviceLayer& l, Session& session, std::uint32_t n,
     HistoryPrefix(s_.ple_norm, hc_dim, session.ple_history_,
                   checkpoint->state->ple_history_, checkpoint->tokens, hc_dim,
                   c.PleConvHistory(), stream_);
+  const bool save_tree_ple = (tree_words_ != nullptr && s_.tree_ple_hist_before != nullptr &&
+                              s_.tree_ple_in != nullptr && n <= kVecBatch);
   PleConv(s_.ple_norm, l.ple_conv1d.f32(), session.ple_history_,
           s_.ple_history_scratch, s_.ple_conv,
           speculative ? session.ple_snapshots_ : RollbackRows{}, n, hc_dim,
-          c.ple_conv_kernel, c.ple_ngram_size, stream_);
+          c.ple_conv_kernel, c.ple_ngram_size, stream_, tree_words_,
+          save_tree_ple ? s_.tree_ple_hist_before : nullptr,
+          save_tree_ple ? s_.tree_ple_in : nullptr);
   PleInject(res, s_.ple_gated, s_.ple_conv,
             static_cast<std::size_t>(n) * hc_dim, stream_);
   return true;
@@ -3319,17 +4075,107 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         (void)hipStreamWaitEvent(stream, event, 0);
     }
   } z_join{stream_};
+  static const bool gdn_sp_env = [] {
+    const char* v = std::getenv("GUFO_SUBPROF");
+    return v != nullptr && v[0] == '1';
+  }();
+  static int gdn_sp_cnt = 0;
+  const bool gdn_sp = gdn_sp_env && n_tokens >= 4096 && (gdn_sp_cnt++ % 30 == 0);
+  hipEvent_t ge[5]{};
+  if (gdn_sp) { for (auto& e : ge) (void)hipEventCreate(&e); (void)hipEventRecord(ge[0], stream_); }
+  const __half* qkv_half = nullptr;
+  const __half* z_half = nullptr;
+  bool conv_half = false;
   if (!l.ssm_in.empty()) {
-    // Wide prefill convolves QKV in the projection's LDS tile. The raw
-    // boundary rows remain available for the rolling history update.
-    if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
-        n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens)) {
+    const std::uint32_t value_dim = c.SsmValueDim();
+    if (!projections_ready && !speculative &&
+        CanUseHipBlasLtGdnIn(l, n_tokens)) {
+      const std::uint32_t H = c.hidden_size;
+      const bool has_f16_cache = (l.ssm_in.f16_merged_data != nullptr);
+      if (!EnsureMoeBlasLtScratch(error_msg) ||
+          (!has_f16_cache &&
+           !EnsureDenseBlasLtScratch(static_cast<std::size_t>(channels) * H, 0,
+                                     error_msg))) {
+        return false;
+      }
+      PrepareHalfInput(x, n_tokens, H);
+      const auto* x_half = static_cast<const __half*>(s_.x_half);
+      auto* qkv_h = reinterpret_cast<__half*>(s_.qkvz);
+      auto* z_h = qkv_h + static_cast<std::size_t>(n_tokens) * channels;
+      if (has_f16_cache) {
+        const auto* w_qkv = static_cast<const __half*>(l.ssm_in.f16_merged_data);
+        const auto* w_z = w_qkv + static_cast<std::size_t>(channels) * H;
+        if (!blaslt_->GemmF16(w_qkv, x_half, qkv_h,
+                              static_cast<int>(channels),
+                              static_cast<int>(n_tokens), static_cast<int>(H),
+                              error_msg) ||
+            !blaslt_->GemmF16(w_z, x_half, z_h,
+                              static_cast<int>(value_dim),
+                              static_cast<int>(n_tokens), static_cast<int>(H),
+                              error_msg)) {
+          return false;
+        }
+      } else {
+        const int gt = static_cast<int>(l.ssm_in.type);
+        if (!DequantRowsToF16(l.ssm_in.data, gt, dense_w_buf_, channels, H,
+                              stream_)) {
+          AssignError(error_msg, "SSM in QKV F16 dequant failed");
+          return false;
+        }
+        const bool qkv_lora_merged =
+            (l.ssm_in.lora == nullptr) ||
+            MergeLoraIntoF16Weight(*l.ssm_in.lora, dense_w_buf_, 0, channels, H,
+                                   blas_);
+        if (!blaslt_->GemmF16(dense_w_buf_, x_half, qkv_h,
+                              static_cast<int>(channels),
+                              static_cast<int>(n_tokens), static_cast<int>(H),
+                              error_msg)) {
+          return false;
+        }
+        const auto* z_src =
+            static_cast<const std::uint8_t*>(l.ssm_in.data) +
+            static_cast<std::size_t>(channels) * QuantRowBytes(l.ssm_in.type, H);
+        if (!DequantRowsToF16(z_src, gt, dense_w_buf_, value_dim, H, stream_)) {
+          AssignError(error_msg, "SSM in Z F16 dequant failed");
+          return false;
+        }
+        const bool z_lora_merged =
+            (l.ssm_in.lora == nullptr) ||
+            MergeLoraIntoF16Weight(*l.ssm_in.lora, dense_w_buf_, channels,
+                                   value_dim, H, blas_);
+        if (!blaslt_->GemmF16(dense_w_buf_, x_half, z_h,
+                              static_cast<int>(value_dim),
+                              static_cast<int>(n_tokens), static_cast<int>(H),
+                              error_msg)) {
+          return false;
+        }
+        if (!(qkv_lora_merged && z_lora_merged)) {
+          ApplyLora(l.ssm_in, x_half, LoraFmt::kF16, H, qkv_h, LoraFmt::kF16,
+                    channels, n_tokens, z_h, value_dim, channels);
+        }
+      }
+      qkv_half = qkv_h;
+      z_half = z_h;
+      qkv = s_.qkvz;
+      z = s_.qkvz;
+      qkv_stride = channels;
+      z_stride = value_dim;
+    } else if (!projections_ready && !speculative && l.ssm_in.lora == nullptr &&
+        WidePrefill(n_tokens) && n_tokens <= options_.max_batch &&
+        DenseF16Route(l.ssm_in, n_tokens)) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
-      // The Z rows feed only the output norm: the side stream computes them
-      // beside the convolution boundary, the alpha/beta GEMM and the
-      // recurrence; the epilogue waits for them before it reads z. With the
-      // shared-expert overlap on ROCm 10.1: pp512 1,287 -> 1,330 tok/s,
-      // pp2048 and pp4096 within 1 %.
+      static const bool conv_f16_env = [] {
+        const char* v = std::getenv("GUFO_SSM_CONV_F16");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+      }();
+      static const bool split_z_env = [] {
+        const char* v = std::getenv("GUFO_SSM_SPLIT_Z");
+        return v != nullptr && v[0] == '1';
+      }();
+      const bool use_conv_half =
+          conv_f16_env && MatrixRows(n_tokens) && c.ssm_head_dim == 128 &&
+          value_dim <= channels;
+      const bool use_split_z = !use_conv_half || split_z_env;
       convolved = DenseF16SsmGemm(
           l.ssm_in.data, static_cast<const __half*>(s_.x_half),
           l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch, n_tokens,
@@ -3341,8 +4187,14 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
               rows.tokens[i] = checkpoint.tokens[i];
             return rows;
           }(),
-          side_stream_, side_start_);
-      if (convolved) {
+          use_split_z ? side_stream_ : nullptr,
+          use_split_z ? side_start_ : nullptr, use_conv_half);
+      if (convolved && use_conv_half) {
+        conv_half = true;
+        z_half = reinterpret_cast<const __half*>(s_.conv_scratch) +
+                 static_cast<std::size_t>(n_tokens) * channels;
+      }
+      if (convolved && use_split_z) {
         if (!Check(hipEventRecord(side_done_, side_stream_), "side stream join",
                    error_msg)) {
           (void)hipStreamSynchronize(side_stream_);
@@ -3352,13 +4204,16 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
         z_join.event = side_done_;
       }
     }
-    if (!projections_ready && !convolved &&
-        !Dense(l.ssm_in, x, s_.qkvz, n_tokens, error_msg)) {
-      return false;
+    if (qkv_half == nullptr) {
+      if (!projections_ready && !convolved &&
+          !Dense(l.ssm_in, x, s_.qkvz, n_tokens, error_msg)) {
+        return false;
+      }
+      qkv = s_.qkvz;
+      z = s_.qkvz + channels;
+      qkv_stride = l.ssm_in.rows;
+      z_stride = conv_half ? value_dim : l.ssm_in.rows;
     }
-    qkv = s_.qkvz;
-    z = s_.qkvz + channels;
-    qkv_stride = z_stride = l.ssm_in.rows;
   } else if (!projections_ready) {
     if (l.ssm_qkv.format_state != nullptr || l.ssm_gate.format_state != nullptr)
         [[unlikely]] {
@@ -3380,6 +4235,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
              kPrefetchOutputBytes);
   // GatedDeltaNet runs a decode pass's alpha/beta projection itself, inside
   // its fused launch where it has one.
+  if (gdn_sp) (void)hipEventRecord(ge[1], stream_);
   GdnAlphaBeta alpha_beta;
   if (!projections_ready) {
     const auto& w = l.ssm_alpha_beta;
@@ -3398,26 +4254,36 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   const bool tiled = MatrixRows(n_tokens) &&
                      l.ssm_out.type == GgmlType::kQ8_0 &&
                      n_tokens <= options_.max_batch;
+  const bool blaslt_ssm_out =
+      project_output && CanUseHipBlasLtSsmOut(l, n_tokens);
   const bool half_output =
-      tiled && ((l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144) ||
-                (l.ssm_out.rows == 2048 && l.ssm_out.cols == 4096));
+      blaslt_ssm_out ||
+      (tiled && ((l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144) ||
+                 (l.ssm_out.rows == 2048 && l.ssm_out.cols == 4096)));
+  const bool tiled_q8 = tiled && !half_output && l.ssm_out.lora == nullptr;
   auto* out_half =
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
   // The existing F32 scratch has room for these slightly padded F16 rows.
   const std::uint32_t half_stride =
-      half_output && n_tokens >= 1024 ? l.ssm_out.cols + 32 : 0;
+      half_output && !blaslt_ssm_out && n_tokens >= 1024 ? l.ssm_out.cols + 32
+                                                         : 0;
   // A decode batch's output projection reads the epilogue's Q8_1 rows.
   const std::uint32_t value_dim = c.SsmValueDim();
   const bool out_q8_1 = project_output && !tiled && !MatrixRows(n_tokens) &&
                         c.ssm_head_dim == 128 &&
                         l.ssm_out.type == GgmlType::kQ8_0 &&
                         l.ssm_out.cols == value_dim && UnpaddedQ8(value_dim);
+  if (gdn_sp) (void)hipEventRecord(ge[2], stream_);
+  bool gdn_panel = false;
+  const bool gdn_can_panel =
+      blaslt_ssm_out && n_tokens == 4096 &&
+      blaslt_->CanBlockOutput(l.ssm_out.f16_merged_data, n_tokens);
   if (!GatedDeltaNet(qkv, qkv_stride, z, z_stride, s_.alpha_beta,
                      l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
                      l.ssm_norm.f32(), s.conv_state, s_.conv_scratch, s_.qn,
                      s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
-                     tiled && !half_output ? s_.x_q8t : nullptr,
+                     tiled_q8 ? s_.x_q8t : nullptr,
                      speculative ? s.state_snapshots : RollbackRows{},
                      speculative ? s.conv_snapshots : RollbackRows{}, n_tokens,
                      c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim,
@@ -3425,23 +4291,91 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
                      convolved, c.rms_eps, stream_, out_half, checkpoint,
                      half_stride, out_q8_1 ? s_.gdn_q8_1 : nullptr, z_ready,
                      n_tokens <= kVecBatch ? gdn_fused_state_ : nullptr,
-                     alpha_beta, PendingFor(s))) {
+                     alpha_beta, PendingFor(s), qkv_half, z_half, conv_half,
+                     gdn_can_panel ? &gdn_panel : nullptr)) {
     AssignError(error_msg, "DeltaNet launch failed");
     return false;
   }
   z_join.event = nullptr;  // GatedDeltaNet waited for the Z rows
+  if (gdn_sp) (void)hipEventRecord(ge[3], stream_);
+  struct GdnSpReport {
+    bool active; hipStream_t s; hipEvent_t* e; std::uint32_t n; bool bl;
+    ~GdnSpReport() {
+      if (!active) return;
+      (void)hipEventRecord(e[4], s); (void)hipEventSynchronize(e[4]);
+      float a=0,b=0,c=0,d=0;
+      (void)hipEventElapsedTime(&a, e[0], e[1]);
+      (void)hipEventElapsedTime(&b, e[1], e[2]);
+      (void)hipEventElapsedTime(&c, e[2], e[3]);
+      (void)hipEventElapsedTime(&d, e[3], e[4]);
+      std::fprintf(stderr, "[GDN_SUBPROF] n=%u blaslt=%d | ssm_in=%.2f ab=%.2f scan=%.2f ssm_out=%.2f | sum=%.2fms (30x=%.0fms)\n",
+                   n, bl ? 1 : 0, a, b, c, d, a+b+c+d, 30.0f*(a+b+c+d));
+      for (int i=0;i<5;++i) (void)hipEventDestroy(e[i]);
+    }
+  } gdn_sp_rep{gdn_sp, stream_, ge, n_tokens, qkv_half != nullptr};
   if (!project_output) {
     return true;
   }
-  if (half_output) {
-    if (!DenseF16Gemm(l.ssm_out.data, out_half, out, n_tokens, l.ssm_out.rows,
-                      l.ssm_out.cols, stream_, half_stride)) {
-      AssignError(error_msg, "SSM output F16 GEMM failed");
+  if (blaslt_ssm_out) {
+    if (!EnsureMoeBlasLtScratch(error_msg)) return false;
+    const __half* w_f16 = static_cast<const __half*>(l.ssm_out.f16_merged_data);
+    bool ssm_out_merged = true;
+    if (w_f16 == nullptr) {
+      if (!DequantRowsToF16(l.ssm_out.data, static_cast<int>(l.ssm_out.type),
+                            moe_w_buf_[0], l.ssm_out.rows, l.ssm_out.cols,
+                            stream_)) {
+        AssignError(error_msg, "SSM out F16 dequant failed");
+        return false;
+      }
+      ssm_out_merged =
+          (l.ssm_out.lora == nullptr) ||
+          MergeLoraIntoF16Weight(*l.ssm_out.lora, moe_w_buf_[0], 0,
+                                 l.ssm_out.rows, l.ssm_out.cols, blas_);
+      w_f16 = moe_w_buf_[0];
+    }
+    const bool carry_output = ssm_out_merged && out == s_.block_out && prefill_phase && !capturing_ && wide_mixer_ &&
+        !prompt_split_active_ && !hook_ && n_tokens >= 512 &&
+        n_tokens <= options_.max_batch && config().hc_count == 4 &&
+        config().hidden_size == 2048;
+    auto* tmp_f16 = reinterpret_cast<__half*>(carry_output ? out : s_.down_e);
+    if (!blaslt_->GemmF16(
+            w_f16, out_half, tmp_f16, static_cast<int>(l.ssm_out.rows),
+            static_cast<int>(n_tokens), static_cast<int>(l.ssm_out.cols),
+            error_msg, gdn_panel)) {
       return false;
+    }
+    if (carry_output) {
+      block_out_half_ = HcRow::F16;
+      return true;
+    }
+    WidenF16ToF32(tmp_f16, out,
+                  static_cast<std::size_t>(n_tokens) * l.ssm_out.rows, stream_);
+    if (!ssm_out_merged) {
+      ApplyLora(l.ssm_out, out_half, LoraFmt::kF16, l.ssm_out.cols, out,
+                LoraFmt::kF32, l.ssm_out.rows, n_tokens);
     }
     return true;
   }
-  if (tiled) {
+  if (half_output) {
+    const bool write_half =
+        prefill_phase && !speculative && !capturing_ && wide_mixer_ &&
+        n_tokens >= 96 && out == s_.block_out && c.hc_count == 4 &&
+        l.ssm_out.rows == 2048 && l.ssm_out.cols == 4096;
+    if (!DenseF16Gemm(l.ssm_out.data, out_half, out, n_tokens, l.ssm_out.rows,
+                      l.ssm_out.cols, stream_, half_stride, write_half)) {
+      AssignError(error_msg, "SSM output F16 GEMM failed");
+      return false;
+    }
+    if (l.ssm_out.lora != nullptr) {
+      ApplyLora(l.ssm_out, out_half, LoraFmt::kF16,
+                half_stride != 0 ? half_stride : l.ssm_out.cols, out,
+                write_half ? LoraFmt::kBF16 : LoraFmt::kF32, l.ssm_out.rows,
+                n_tokens);
+    }
+    if (write_half) block_out_half_ = HcRow::BF16;
+    return true;
+  }
+  if (tiled_q8) {
     q8t_src_ = nullptr;
     if (!W8A8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
                   l.ssm_out.cols, stream_)) {
@@ -3493,10 +4427,19 @@ bool Executor::DefaultAttention(
   const std::uint32_t kv_row = c.AttentionKvDim();
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
+  static const bool qsa_sp_env = [] {
+    const char* v = std::getenv("GUFO_SUBPROF");
+    return v != nullptr && v[0] == '1';
+  }();
+  static int qsa_sp_cnt = 0;
+  const bool qsa_sp = qsa_sp_env && n_tokens >= 4096 && (qsa_sp_cnt++ % 10 == 0);
+  hipEvent_t qe[5]{};
+  if (qsa_sp) { for (auto& e : qe) (void)hipEventCreate(&e); (void)hipEventRecord(qe[0], stream_); }
   bool prepared = false;
   if (!l.attn_qkv.empty()) {
     const bool fused_projection =
-        !projections_ready && WidePrefill(n_tokens) &&
+        !projections_ready && l.attn_qkv.lora == nullptr &&
+        !CanUseHipBlasLtAttnQkv(l, n_tokens) && WidePrefill(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
         l.attn_qkv.rows == (2 * c.num_heads + 4) * 256 &&
         l.attn_qkv.cols == c.hidden_size &&
@@ -3513,6 +4456,50 @@ bool Executor::DefaultAttention(
         AssignError(error_msg, "fused attention projection failed");
         return false;
       }
+    } else if (!projections_ready && CanUseHipBlasLtAttnQkv(l, n_tokens)) {
+      const __half* w_f16 = static_cast<const __half*>(l.attn_qkv.f16_merged_data);
+      if (!EnsureMoeBlasLtScratch(error_msg) ||
+          (w_f16 == nullptr &&
+           !EnsureDenseBlasLtScratch(
+               static_cast<std::size_t>(l.attn_qkv.rows) * l.attn_qkv.cols, 0,
+               error_msg))) {
+        return false;
+      }
+      PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
+      bool qkv_merged = true;
+      if (w_f16 == nullptr) {
+        if (!DequantRowsToF16(l.attn_qkv.data, static_cast<int>(l.attn_qkv.type),
+                              dense_w_buf_, l.attn_qkv.rows, l.attn_qkv.cols,
+                              stream_)) {
+          AssignError(error_msg, "Attn QKV F16 dequant failed");
+          return false;
+        }
+        qkv_merged =
+            (l.attn_qkv.lora == nullptr) ||
+            MergeLoraIntoF16Weight(*l.attn_qkv.lora, dense_w_buf_, 0,
+                                   l.attn_qkv.rows, l.attn_qkv.cols, blas_);
+        w_f16 = dense_w_buf_;
+      }
+      auto* qg_half = reinterpret_cast<__half*>(s_.qg);
+      if (!blaslt_->GemmF16(w_f16, static_cast<const __half*>(s_.x_half),
+                            qg_half, static_cast<int>(l.attn_qkv.rows),
+                            static_cast<int>(n_tokens),
+                            static_cast<int>(l.attn_qkv.cols), error_msg)) {
+        return false;
+      }
+      if (!qkv_merged) {
+        ApplyLora(l.attn_qkv, s_.x_half, LoraFmt::kF16, l.attn_qkv.cols,
+                  qg_half, LoraFmt::kF16, l.attn_qkv.rows, n_tokens);
+      }
+      prepared = PrepareAttentionF16(
+          qg_half, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
+          s_.q, s_.attn_gate, s.k_cache, s.v_cache, n_tokens, c.num_heads,
+          c.num_kv_heads, c.head_dim, c.rotary_dim, pos, c.rope_theta,
+          c.rms_eps, stream_, s.rope, prefill_phase, yarn_, tree_words_);
+      if (!prepared) {
+        AssignError(error_msg, "PrepareAttentionF16 failed");
+        return false;
+      }
     } else {
       if (!projections_ready &&
           !Dense(l.attn_qkv, x, s_.qg, n_tokens, error_msg)) {
@@ -3522,7 +4509,7 @@ bool Executor::DefaultAttention(
           s_.qg, l.attn_qkv.rows, l.attn_q_norm.f32(), l.attn_k_norm.f32(),
           s_.q, s_.attn_gate, s.k_cache, s.v_cache, n_tokens, c.num_heads,
           c.num_kv_heads, c.head_dim, c.rotary_dim, pos, c.rope_theta,
-          c.rms_eps, stream_, s.rope, prefill_phase, yarn_);
+          c.rms_eps, stream_, s.rope, prefill_phase, yarn_, tree_words_);
       if (!prepared) {
         UnpackQGate(s_.qg, l.attn_qkv.rows, s_.q, s_.attn_gate, s_.k, s_.v,
                     n_tokens, c.num_heads, c.head_dim, kv_row, stream_);
@@ -3560,9 +4547,9 @@ bool Executor::DefaultAttention(
     RmsNormRows(s_.k, l.attn_k_norm.f32(), s_.k, n_tokens * c.num_kv_heads,
                 c.head_dim, 1, c.rms_eps, stream_);
     Rope(s_.q, n_tokens, c.num_heads, c.head_dim, c.rotary_dim, pos,
-         c.rope_theta, stream_, s.rope, yarn_);
+         c.rope_theta, stream_, s.rope, yarn_, tree_words_);
     Rope(s_.k, n_tokens, c.num_kv_heads, c.head_dim, c.rotary_dim, pos,
-         c.rope_theta, stream_, s.rope, yarn_);
+         c.rope_theta, stream_, s.rope, yarn_, tree_words_);
     StoreKv(s_.k, s.k_cache, n_tokens, kv_row, pos, stream_);
     StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
   }
@@ -3574,6 +4561,7 @@ bool Executor::DefaultAttention(
            (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
             w.type == GgmlType::kBF16);
   };
+  if (qsa_sp) (void)hipEventRecord(qe[1], stream_);
   const bool indexed =
       sparse && s.index_k != nullptr && !projections_ready &&
       !MatrixRows(n_tokens) && small(l.indexer_k) && small(l.indexer_q) &&
@@ -3605,7 +4593,8 @@ bool Executor::DefaultAttention(
                           .pool_blocks = pool_grid,
                           .rope = s.rope,
                           .yarn = yarn_,
-                          .state = indexer_fused_state_},
+                          .state = indexer_fused_state_,
+                          .tree = tree_words_},
                          stream_);
   // Raw keys survive only until pooling. The ring holds the initial
   // pre-budget backlog and a batch, independently for trunk and predictor.
@@ -3628,7 +4617,7 @@ bool Executor::DefaultAttention(
                   n_tokens * c.indexer_heads, c.indexer_head_dim, 1, c.rms_eps,
                   stream_);
       Rope(s_.iq, n_tokens, c.indexer_heads, c.indexer_head_dim, c.rotary_dim,
-           pos, c.rope_theta, stream_, s.rope, yarn_);
+           pos, c.rope_theta, stream_, s.rope, yarn_, tree_words_);
       PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
                         first_block, pos, n_tokens, pool_grid, c.compress_ratio,
                         c.indexer_head_dim, c.rotary_dim, c.rope_theta,
@@ -3657,19 +4646,47 @@ bool Executor::DefaultAttention(
       // max_blocks).
       const std::uint32_t live =
           n_tokens > kVecBatch ? (start_pos + t0 + n) / c.compress_ratio : 0;
-      SelectBlocks(s_.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
-                               c.indexer_head_dim,
-                   s.block_k,
-                   s_.mask + static_cast<std::size_t>(t0) * mask_words_,
-                   s_.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
-                   c.compress_ratio, c.indexer_top_k / c.compress_ratio,
-                   mask_words_, max_blocks, stream_, live);
+      const bool use_blaslt_sel =
+          HipBlasLtSelectEnabled() && !capturing_ && blaslt_ != nullptr &&
+          n_tokens >= 256 && live > c.indexer_top_k / c.compress_ratio &&
+          c.indexer_heads == 4 && c.indexer_head_dim == 128;
+      if (use_blaslt_sel) {
+        const std::size_t q_elems =
+            static_cast<std::size_t>(n) * c.indexer_heads * c.indexer_head_dim;
+        const std::size_t out_elems =
+            static_cast<std::size_t>(n) * c.indexer_heads * live;
+        if (!EnsureDenseBlasLtScratch(q_elems, out_elems, error_msg))
+          return false;
+        NarrowActivations(s_.iq + static_cast<std::size_t>(t0) *
+                                      c.indexer_heads * c.indexer_head_dim,
+                          dense_w_buf_, false, q_elems, stream_);
+        if (!blaslt_->GemmF16(s.block_k, dense_w_buf_, dense_out_buf_,
+                              static_cast<int>(live),
+                              static_cast<int>(n * c.indexer_heads),
+                              static_cast<int>(c.indexer_head_dim), error_msg)) {
+          return false;
+        }
+        SelectReduceRelu4AndMark(
+            dense_out_buf_,
+            s_.mask + static_cast<std::size_t>(t0) * mask_words_, s_.scores, n,
+            pos, t0, c.compress_ratio, c.indexer_top_k / c.compress_ratio,
+            mask_words_, max_blocks, live, stream_);
+      } else {
+        SelectBlocks(s_.iq + static_cast<std::size_t>(t0) * c.indexer_heads *
+                                 c.indexer_head_dim,
+                     s.block_k,
+                     s_.mask + static_cast<std::size_t>(t0) * mask_words_,
+                     s_.scores, n, pos, t0, c.indexer_heads, c.indexer_head_dim,
+                     c.compress_ratio, c.indexer_top_k / c.compress_ratio,
+                     mask_words_, max_blocks, stream_, live);
+      }
     }
     mask = s_.mask;
   }
   // Wide batches run the fused WMMA kernel (never inside a graph: the kv
   // extent is a host value), output gate included, skipping the key tiles
   // no query of a block selected; the per-token kernel covers the rest.
+  if (qsa_sp) (void)hipEventRecord(qe[2], stream_);
   if (last_only &&
       !Check(hipMemsetAsync(s_.ctx, 0,
                             static_cast<std::size_t>(n_tokens) *
@@ -3682,6 +4699,21 @@ bool Executor::DefaultAttention(
   // batch that crosses it, so each position's key sweep (and its rounding)
   // does not depend on where the prefill chunks fall. The sparse part goes
   // first: it is the launch that can be refused.
+  const bool ctx_lt_direct =
+      prefill_phase && project_output && !last_only && n_tokens >= 2048 &&
+      n_tokens <= 4096 && l.attn_out.cols == 4096 &&
+      c.AttentionQDim() == 4096 && l.attn_out.f16_merged_data &&
+      !prompt_split_active_ && !hook_ && CanUseHipBlasLtAttnOut(l, n_tokens) &&
+      pp::Enabled();
+  const bool ctx_out_half =
+      ctx_lt_direct ||
+      (project_output && MatrixRows(n_tokens) && !last_only &&
+       !CanUseHipBlasLtAttnOut(l, n_tokens) &&
+       l.attn_out.type == GgmlType::kQ8_0 &&
+       l.attn_out.cols == c.AttentionQDim() && l.attn_out.cols % 32 == 0);
+  const bool use_blocked_attention =
+      ctx_lt_direct && n_tokens == 4096 && pp::Enabled() &&
+      blaslt_->CanBlockOutput(l.attn_out.f16_merged_data, n_tokens);
   const auto attend = [&](std::uint32_t first, std::uint32_t rows, bool last) {
     const std::uint32_t pos = start_pos + first;
     const std::uint32_t dense_rows = mask != nullptr && pos < c.indexer_top_k
@@ -3690,6 +4722,7 @@ bool Executor::DefaultAttention(
     const auto at = [&](std::uint32_t row) {
       return std::size_t{first + row} * c.AttentionQDim();
     };
+    __half* ctx_h = ctx_out_half ? reinterpret_cast<__half*>(s_.ctx) : nullptr;
     return (dense_rows == rows ||
             WmmaCausalAttention(
                 s_.q + at(dense_rows), s_.attn_gate + at(dense_rows), s.k_cache,
@@ -3698,12 +4731,111 @@ bool Executor::DefaultAttention(
                      : nullptr,
                 mask_words_, s_.ctx + at(dense_rows), rows - dense_rows,
                 pos + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
-                c.compress_ratio, stream_, last)) &&
+                c.compress_ratio, stream_, last,
+                ctx_h
+                    ? ctx_h + (use_blocked_attention ? (first + dense_rows) * 64
+                                                     : at(dense_rows))
+                    : nullptr,
+                use_blocked_attention)) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
-            WmmaCausalAttention(s_.q + at(0), s_.attn_gate + at(0), s.k_cache,
-                                s.v_cache, nullptr, mask_words_, s_.ctx + at(0),
-                                dense_rows, pos, c.num_heads, c.num_kv_heads,
-                                c.head_dim, c.compress_ratio, stream_, last));
+            WmmaCausalAttention(
+                s_.q + at(0), s_.attn_gate + at(0), s.k_cache, s.v_cache,
+                nullptr, mask_words_, s_.ctx + at(0), dense_rows, pos,
+                c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio,
+                stream_, last,
+                ctx_h
+                    ? ctx_h + (use_blocked_attention ? (first + 0) * 64 : at(0))
+                    : nullptr,
+                use_blocked_attention));
+  };
+  const auto project_attn_out = [&]() -> bool {
+    if (qsa_sp) (void)hipEventRecord(qe[3], stream_);
+    struct QsaSpReport {
+      bool active; hipStream_t s; hipEvent_t* e; std::uint32_t n; bool bl;
+      ~QsaSpReport() {
+        if (!active) return;
+        (void)hipEventRecord(e[4], s); (void)hipEventSynchronize(e[4]);
+        float a=0,b=0,c=0,d=0;
+        (void)hipEventElapsedTime(&a, e[0], e[1]);
+        (void)hipEventElapsedTime(&b, e[1], e[2]);
+        (void)hipEventElapsedTime(&c, e[2], e[3]);
+        (void)hipEventElapsedTime(&d, e[3], e[4]);
+        std::fprintf(stderr, "[QSA_SUBPROF] n=%u blaslt=%d | qkv+prep=%.2f idx+sel=%.2f attn=%.2f out=%.2f | sum=%.2fms (10x=%.0fms)\n",
+                     n, bl ? 1 : 0, a, b, c, d, a+b+c+d, 10.0f*(a+b+c+d));
+        for (int i=0;i<5;++i) (void)hipEventDestroy(e[i]);
+      }
+    } qsa_sp_rep{qsa_sp, stream_, qe, n_tokens, CanUseHipBlasLtAttnQkv(l, n_tokens)};
+    if (!project_output) return true;
+    if (CanUseHipBlasLtAttnOut(l, n_tokens)) {
+      if (!EnsureMoeBlasLtScratch(error_msg)) return false;
+      const std::size_t ctx_elems =
+          static_cast<std::size_t>(n_tokens) * l.attn_out.cols;
+      auto* ctx_half = reinterpret_cast<__half*>(s_.down_e);
+      auto* out_half = ctx_half + ctx_elems;
+      if (ctx_lt_direct)
+        ctx_half = reinterpret_cast<__half*>(s_.ctx);
+      else
+        NarrowActivations(s_.ctx, ctx_half, false, ctx_elems, stream_);
+      const __half* w_f16 = static_cast<const __half*>(l.attn_out.f16_merged_data);
+      bool attn_out_merged = true;
+      if (w_f16 == nullptr) {
+        if (!DequantRowsToF16(l.attn_out.data, static_cast<int>(l.attn_out.type),
+                              moe_w_buf_[0], l.attn_out.rows, l.attn_out.cols,
+                              stream_)) {
+          AssignError(error_msg, "Attn out F16 dequant failed");
+          return false;
+        }
+        attn_out_merged =
+            (l.attn_out.lora == nullptr) ||
+            MergeLoraIntoF16Weight(*l.attn_out.lora, moe_w_buf_[0], 0,
+                                   l.attn_out.rows, l.attn_out.cols, blas_);
+        w_f16 = moe_w_buf_[0];
+      }
+      const bool carry_output = attn_out_merged && out == s_.block_out && prefill_phase && !capturing_ && wide_mixer_ &&
+        !prompt_split_active_ && !hook_ && n_tokens >= 512 &&
+        n_tokens <= options_.max_batch && config().hc_count == 4 &&
+        config().hidden_size == 2048;
+      if (carry_output) out_half = reinterpret_cast<__half*>(out);
+      if (!blaslt_->GemmF16(
+              w_f16, ctx_half, out_half, static_cast<int>(l.attn_out.rows),
+              static_cast<int>(n_tokens), static_cast<int>(l.attn_out.cols),
+              error_msg, use_blocked_attention)) {
+        return false;
+      }
+      if (carry_output) {
+        block_out_half_ = HcRow::F16;
+        return true;
+      }
+      WidenF16ToF32(out_half, out,
+                    static_cast<std::size_t>(n_tokens) * l.attn_out.rows,
+                    stream_);
+      if (!attn_out_merged) {
+        ApplyLora(l.attn_out, ctx_half, LoraFmt::kF16, l.attn_out.cols, out,
+                  LoraFmt::kF32, l.attn_out.rows, n_tokens);
+      }
+      return true;
+    }
+    if (ctx_out_half) {
+      const bool write_half =
+          prefill_phase && !capturing_ && wide_mixer_ &&
+          n_tokens >= 96 && out == s_.block_out && c.hc_count == 4 &&
+          l.attn_out.rows == 2048 && l.attn_out.cols == 4096;
+      if (!DenseF16Gemm(l.attn_out.data,
+                        reinterpret_cast<const __half*>(s_.ctx), out, n_tokens,
+                        l.attn_out.rows, l.attn_out.cols, stream_, 0,
+                        write_half)) {
+        AssignError(error_msg, "Attn out F16 GEMM failed");
+        return false;
+      }
+      if (l.attn_out.lora != nullptr) {
+        ApplyLora(l.attn_out, s_.ctx, LoraFmt::kF16, l.attn_out.cols, out,
+                  write_half ? LoraFmt::kBF16 : LoraFmt::kF32, l.attn_out.rows,
+                  n_tokens);
+      }
+      if (write_half) block_out_half_ = HcRow::BF16;
+      return true;
+    }
+    return Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
   };
   if (checkpoints.count != 0 && checkpoints.tokens[0] < n_tokens) {
     // Sparse tiles compact the union of their queries' selected keys.
@@ -3720,12 +4852,10 @@ bool Executor::DefaultAttention(
       }
       first = std::max(first, end);
     }
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    return project_attn_out();
   }
   if (MatrixRows(n_tokens) && attend(0, n_tokens, last_only)) {
-    return !project_output ||
-           Dense(l.attn_out, s_.ctx, out, n_tokens, error_msg);
+    return project_attn_out();
   }
   // Narrow batches split each row's key tiles over kAttnSplits blocks so a
   // decode step at depth fills the device.
@@ -3736,7 +4866,7 @@ bool Executor::DefaultAttention(
                   c.compress_ratio, stream_, split ? s_.attn_lists : nullptr,
                   split ? s_.attn_counts : nullptr,
                   c.compress_ratio > 0 ? c.indexer_top_k / c.compress_ratio : 0,
-                  c.indexer_top_k);
+                  c.indexer_top_k, tree_words_);
   const std::uint32_t q_dim = c.AttentionQDim();
   const std::size_t ctx_count = static_cast<std::size_t>(n_tokens) * q_dim;
   // A decode batch's output projection reads the gate's Q8_1 rows.
@@ -3765,16 +4895,37 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
       RouterFused(l.router.data, SmallType(l.router.type), x, s_.router, s_.ids,
                   s_.weights, n_tokens, l.router.rows, l.router.cols,
                   c.num_experts, used, router_fused_state_, stream_);
+  static const bool rsp_env = [] {
+    const char* v = std::getenv("GUFO_SUBPROF");
+    return v != nullptr && v[0] == '1';
+  }();
+  static int rsp_cnt = 0;
+  const bool rsp = rsp_env && n_tokens >= 4096 && (rsp_cnt++ % 40 == 1);
+  hipEvent_t re[4]{};
+  if (rsp) { for (auto& e : re) (void)hipEventCreate(&e); (void)hipEventRecord(re[0], stream_); }
   if (!fused) {
     if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
       return false;
     }
+    if (rsp) (void)hipEventRecord(re[1], stream_);
     RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
                c.num_experts, used, stream_);
+    if (rsp) (void)hipEventRecord(re[2], stream_);
   }
   if (ExpertMatrixRows(n_tokens)) {
     ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
                  stream_);
+    if (rsp) {
+      (void)hipEventRecord(re[3], stream_);
+      (void)hipEventSynchronize(re[3]);
+      float a=0, b=0, d=0;
+      (void)hipEventElapsedTime(&a, re[0], re[1]);
+      (void)hipEventElapsedTime(&b, re[1], re[2]);
+      (void)hipEventElapsedTime(&d, re[2], re[3]);
+      std::fprintf(stderr, "[ROUTER_SUBPROF] n=%u | gemm=%.2f topk=%.2f counts=%.2f | sum=%.2fms (40x=%.0fms)\n",
+                   n_tokens, a, b, d, a+b+d, 40.0f*(a+b+d));
+      for (auto& e : re) (void)hipEventDestroy(e);
+    }
     counts_tokens_ = n_tokens;
     if (!Check(hipMemcpyAsync(counts_host_, s_.expert_counts,
                               c.num_experts * sizeof(std::uint32_t),
@@ -3788,7 +4939,8 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   // Only the Q8_0 shared expert overlaps (see DefaultMoeFfn).
   const bool overlap = (ExpertMatrixRows(n_tokens) ||
                         (decode_overlap_ && n_tokens <= kVecBatch)) &&
-                       !last_only && l.shexp_gate.type == GgmlType::kQ8_0 &&
+                       !last_only && !CanUseHipBlasLtSharedExpert(l, n_tokens) &&
+                       l.shexp_gate.type == GgmlType::kQ8_0 &&
                        l.shexp_up.type == GgmlType::kQ8_0 &&
                        l.shexp_down.type == GgmlType::kQ8_0;
   const ext::qwen::qwen4::MoeRouting routing{
@@ -3819,17 +4971,114 @@ bool Executor::SharedExpertRows(const DeviceLayer& l, const float* x,
                                 std::uint32_t n_tokens,
                                 std::string* error_msg) const {
   shexp_half_ready_ = false;
+  shexp_out_half_ = HcRow::F32;
+  if (stream_ != side_stream_ && CanUseHipBlasLtSharedExpert(l, n_tokens)) {
+    if (!EnsureMoeBlasLtScratch(error_msg)) return false;
+    const Config& c = config();
+    const std::uint32_t H = c.hidden_size;
+    const std::uint32_t SF = c.shared_expert_ff;
+    PrepareHalfInput(x, n_tokens, H);
+    const auto* x_half = static_cast<const __half*>(s_.x_half);
+    const auto* gate_f16 = static_cast<const __half*>(l.shexp_gate.f16_merged_data);
+    const auto* up_f16 = static_cast<const __half*>(l.shexp_up.f16_merged_data);
+    const bool gu_cached =
+        gate_f16 != nullptr &&
+        up_f16 == gate_f16 + static_cast<std::size_t>(SF) * H;
+    const __half* gu_w = gate_f16;
+    bool gate_merged = true;
+    bool up_merged = true;
+    if (!gu_cached) {
+      if (!DequantGateUpChunkToF16(l.shexp_gate.data, l.shexp_up.data,
+                                   static_cast<int>(l.shexp_gate.type),
+                                   moe_w_buf_[0], 0, 1, SF, H, stream_)) {
+        AssignError(error_msg, "SharedExpert GateUp F16 dequant failed");
+        return false;
+      }
+      gate_merged =
+          (l.shexp_gate.lora == nullptr) ||
+          MergeLoraIntoF16Weight(*l.shexp_gate.lora, moe_w_buf_[0], 0, SF, H,
+                                 blas_);
+      up_merged =
+          (l.shexp_up.lora == nullptr) ||
+          MergeLoraIntoF16Weight(*l.shexp_up.lora,
+                                 moe_w_buf_[0] + static_cast<std::size_t>(SF) * H,
+                                 0, SF, H, blas_);
+      gu_w = moe_w_buf_[0];
+    }
+    auto* gu_out = reinterpret_cast<__half*>(s_.shexp_up);
+    if (!blaslt_->GemmF16(gu_w, x_half, gu_out,
+                          static_cast<int>(2 * SF), static_cast<int>(n_tokens),
+                          static_cast<int>(H), error_msg)) {
+      return false;
+    }
+    if (!gate_merged) {
+      ApplyLora(l.shexp_gate, x_half, LoraFmt::kF16, H, gu_out, LoraFmt::kF16,
+                2U * SF, n_tokens);
+    }
+    if (!up_merged) {
+      ApplyLora(l.shexp_up, x_half, LoraFmt::kF16, H, gu_out + SF,
+                LoraFmt::kF16, 2U * SF, n_tokens);
+    }
+    SwigluInterleavedF16(gu_out, s_.shexp_half, n_tokens, SF, stream_);
+    const __half* dn_w = static_cast<const __half*>(l.shexp_down.f16_merged_data);
+    bool down_merged = true;
+    if (dn_w == nullptr) {
+      if (!DequantRowsToF16(l.shexp_down.data, static_cast<int>(l.shexp_down.type),
+                            moe_w_buf_[0], H, SF, stream_)) {
+        AssignError(error_msg, "SharedExpert Down F16 dequant failed");
+        return false;
+      }
+      down_merged =
+          (l.shexp_down.lora == nullptr) ||
+          MergeLoraIntoF16Weight(*l.shexp_down.lora, moe_w_buf_[0], 0, H, SF,
+                                 blas_);
+      dn_w = moe_w_buf_[0];
+    }
+    // An outstanding additive adapter still requires its original F32 buffer.
+    const bool keep_half = down_merged && prefill_phase && !capturing_ && wide_mixer_ &&
+        !prompt_split_active_ && !hook_ && n_tokens >= 512 &&
+        n_tokens <= options_.max_batch && config().hc_count == 4 &&
+        config().hidden_size == 2048;
+    auto* dn_out = keep_half ? reinterpret_cast<__half*>(s_.shexp_out)
+                             : reinterpret_cast<__half*>(s_.down_e);
+    if (!blaslt_->GemmF16(dn_w, s_.shexp_half, dn_out,
+                          static_cast<int>(H), static_cast<int>(n_tokens),
+                          static_cast<int>(SF), error_msg)) {
+      return false;
+    }
+    if (keep_half) {
+      shexp_out_half_ = HcRow::F16;
+    } else {
+      WidenF16ToF32(dn_out, s_.shexp_out, static_cast<std::size_t>(n_tokens) * H,
+                    stream_);
+      if (!down_merged) {
+        ApplyLora(l.shexp_down, s_.shexp_half, LoraFmt::kF16, SF, s_.shexp_out,
+                  LoraFmt::kF32, H, n_tokens);
+      }
+    }
+    return true;
+  }
   if (!GatedDense(l.shexp_up, l.shexp_gate, x, s_.shexp_up, n_tokens,
                   &l.shexp_down, error_msg)) {
     return false;
   }
   if (shexp_half_ready_) {
     shexp_half_ready_ = false;
+    const bool write_half =
+        prefill_phase && !capturing_ && wide_mixer_ && n_tokens >= 96 &&
+        config().hc_count == 4 && l.shexp_down.rows == 2048;
     if (!DenseF16Gemm(l.shexp_down.data, s_.shexp_half, s_.shexp_out, n_tokens,
-                      l.shexp_down.rows, l.shexp_down.cols, stream_)) {
+                      l.shexp_down.rows, l.shexp_down.cols, stream_, 0,
+                      write_half)) {
       AssignError(error_msg, "shared expert F16 GEMM failed");
       return false;
     }
+    if (l.shexp_down.lora != nullptr) {
+      ApplyLora(l.shexp_down, s_.shexp_half, LoraFmt::kF16, l.shexp_down.cols,
+                s_.shexp_out, write_half ? LoraFmt::kBF16 : LoraFmt::kF32,
+                l.shexp_down.rows, n_tokens);
+    }
+    shexp_out_half_ = write_half ? HcRow::BF16 : HcRow::F32;
     return true;
   }
   return Dense(l.shexp_down, s_.shexp_up, s_.shexp_out, n_tokens, error_msg);
@@ -3860,6 +5109,9 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
   // is separately qualified. Rows are the total token rows, not sessions.
   const bool overlap = routing.overlap;
   const hipStream_t main = stream_;
+  if (overlap && MatrixRows(n_tokens) && n_tokens <= scratch_rows_) {
+    PrepareHalfInput(x, n_tokens, c.hidden_size);
+  }
   if (overlap) {
     if (!Check(hipEventRecord(side_start_, main), "side stream fork",
                error_msg) ||
@@ -3940,6 +5192,35 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
       throw;
     }
   }
+  static const bool msp_env = [] {
+    const char* v = std::getenv("GUFO_SUBPROF");
+    return v != nullptr && v[0] == '1';
+  }();
+  static int msp_cnt = 0;
+  const bool msp = msp_env && n_tokens >= 4096 && (msp_cnt++ % 40 == 1);
+  if (msp) {
+    hipEvent_t me[3]{};
+    for (auto& e : me) (void)hipEventCreate(&e);
+    (void)hipEventRecord(me[0], stream_);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok1 = MoeExperts(l, x, out, n_tokens, error_msg);
+    const auto t1 = std::chrono::steady_clock::now();
+    (void)hipEventRecord(me[1], stream_);
+    const bool ok2 = ok1 && JoinSide(error_msg);
+    (void)hipEventRecord(me[2], stream_);
+    (void)hipEventSynchronize(me[2]);
+    float exp_ms = 0, join_ms = 0;
+    (void)hipEventElapsedTime(&exp_ms, me[0], me[1]);
+    (void)hipEventElapsedTime(&join_ms, me[1], me[2]);
+    const double host_ms =
+        std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::fprintf(stderr,
+                 "[MOE_SPLIT] n=%u overlap=%d | experts_gpu=%.2f join_side=%.2f "
+                 "experts_host=%.2fms\n",
+                 n_tokens, overlap ? 1 : 0, exp_ms, join_ms, host_ms);
+    for (auto& e : me) (void)hipEventDestroy(e);
+    return ok2;
+  }
   return MoeExperts(l, x, out, n_tokens, error_msg) && JoinSide(error_msg);
 }
 
@@ -4013,10 +5294,431 @@ bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
          (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
           l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
-         (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
+         (l.ffn_down_exps.type == GgmlType::kQ4_K ||
+          l.ffn_down_exps.type == GgmlType::kQ5_1 ||
           l.ffn_down_exps.type == GgmlType::kQ5_K ||
           l.ffn_down_exps.type == GgmlType::kQ8_0) &&
          c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
+}
+
+namespace {
+
+int HipBlasLtMoeMode() {
+  static const int mode = [] {
+    const char* v = std::getenv("GUFO_HIPBLASLT_MOE");
+    if (v == nullptr) return 1;
+    if (v[0] == '0') return 0;
+    if (v[0] == '2' || v[0] == 'f') return 2;
+    return 1;
+  }();
+  return mode;
+}
+
+bool HipBlasLtMoeEnabled() { return HipBlasLtMoeMode() != 0; }
+
+std::uint32_t HipBlasLtMoeMinTokens() {
+  static const std::uint32_t min_tok = [] {
+    const char* v = std::getenv("GUFO_HIPBLASLT_MOE_MIN_TOKENS");
+    if (v != nullptr && v[0] != '\0') {
+      const long parsed = std::strtol(v, nullptr, 10);
+      if (parsed > 0) return static_cast<std::uint32_t>(parsed);
+    }
+    return 512U;
+  }();
+  return min_tok;
+}
+
+bool MoeDeqOverlapEnabled() {
+  static const bool overlap = [] {
+    const char* v = std::getenv("GUFO_MOE_DEQ_OVERLAP");
+    return v == nullptr || v[0] != '0';
+  }();
+  return overlap;
+}
+
+bool IsHipBlasLtMoeWeight(GgmlType t) {
+  return t == GgmlType::kQ4_K || t == GgmlType::kQ5_K ||
+         t == GgmlType::kQ6_K || t == GgmlType::kQ8_0;
+}
+
+
+
+constexpr std::uint32_t kMoeBlasLtChunkExperts = 4;
+
+}  // namespace
+
+bool HipBlasLtDenseF16Enabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_HIPBLASLT_F16_DENSE");
+    return v != nullptr && v[0] == '1';
+  }();
+  return enabled;
+}
+
+bool HipBlasLtDenseF16ForLora(const DeviceTensor& w) {
+  static const bool force_off = [] {
+    const char* v = std::getenv("GUFO_HIPBLASLT_F16_DENSE");
+    return v != nullptr && v[0] == '0';
+  }();
+  if (HipBlasLtDenseF16Enabled()) return true;
+  return !force_off && w.lora != nullptr;
+}
+
+static bool HcF16DownEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_HC_F16_DOWN");
+    return v != nullptr && v[0] == '1';
+  }();
+  return enabled;
+}
+
+bool Executor::CanUseHipBlasLtMoe(const DeviceLayer& l,
+                                  std::uint32_t n_tokens) const {
+  const Config& c = config();
+  const int mode = HipBlasLtMoeMode();
+  if (mode == 0) return false;
+  if (mode == 1 && WmmaExperts(l, n_tokens)) return false;
+  return !capturing_ &&
+         n_tokens >= HipBlasLtMoeMinTokens() && n_tokens <= scratch_rows_ &&
+         blaslt_ != nullptr && c.hidden_size % 256 == 0 &&
+         c.expert_ff % 256 == 0 && l.ffn_gate_exps.type == l.ffn_up_exps.type &&
+         IsHipBlasLtMoeWeight(l.ffn_gate_exps.type) &&
+         IsHipBlasLtMoeWeight(l.ffn_down_exps.type);
+}
+
+static std::uint32_t LoraF16CacheMinTokens() {
+  static const std::uint32_t min_tok = [] {
+    const char* v = std::getenv("GUFO_QWEN4_LORA_F16_MIN_TOKENS");
+    if (v != nullptr && v[0] != '\0') {
+      const long parsed = std::strtol(v, nullptr, 10);
+      if (parsed > 0) return static_cast<std::uint32_t>(parsed);
+    }
+    return 512U;
+  }();
+  return min_tok;
+}
+
+bool Executor::CanUseHipBlasLtSharedExpert(const DeviceLayer& l,
+                                           std::uint32_t n_tokens) const {
+  const Config& c = config();
+  const auto* g_f16 = static_cast<const __half*>(l.shexp_gate.f16_merged_data);
+  const auto* u_f16 = static_cast<const __half*>(l.shexp_up.f16_merged_data);
+  const bool all_cached =
+      g_f16 != nullptr &&
+      u_f16 == g_f16 + static_cast<std::size_t>(c.shared_expert_ff) * c.hidden_size &&
+      l.shexp_down.f16_merged_data != nullptr;
+  const std::uint32_t min_tok =
+      all_cached ? std::min(HipBlasLtMoeMinTokens(), LoraF16CacheMinTokens())
+                 : HipBlasLtMoeMinTokens();
+  return (HipBlasLtDenseF16Enabled() || HipBlasLtDenseF16ForLora(l.shexp_gate) || HipBlasLtDenseF16ForLora(l.shexp_up) || HipBlasLtDenseF16ForLora(l.shexp_down)) && HipBlasLtMoeEnabled() && !capturing_ &&
+         n_tokens >= min_tok && n_tokens <= scratch_rows_ &&
+         blaslt_ != nullptr && c.hidden_size % 256 == 0 &&
+         c.shared_expert_ff % 256 == 0 &&
+         l.shexp_gate.rows == c.shared_expert_ff &&
+         l.shexp_up.rows == c.shared_expert_ff &&
+         l.shexp_down.rows == c.hidden_size &&
+         l.shexp_down.cols == c.shared_expert_ff &&
+         l.shexp_gate.type == l.shexp_up.type &&
+         (all_cached || l.shexp_gate.type != GgmlType::kQ8_0) &&
+         IsHipBlasLtMoeWeight(l.shexp_gate.type) &&
+         IsHipBlasLtMoeWeight(l.shexp_down.type);
+}
+
+bool Executor::CanUseHipBlasLtGdnIn(const DeviceLayer& l,
+                                    std::uint32_t n_tokens) const {
+  const Config& c = config();
+  const std::uint32_t ch = c.SsmConvChannels();
+  const std::uint32_t vd = c.SsmValueDim();
+  const std::uint32_t min_tok =
+      (l.ssm_in.f16_merged_data != nullptr)
+          ? std::min(HipBlasLtMoeMinTokens(), LoraF16CacheMinTokens())
+          : HipBlasLtMoeMinTokens();
+  return HipBlasLtDenseF16ForLora(l.ssm_in) && !capturing_ &&
+         n_tokens >= min_tok &&
+         n_tokens <= options_.max_batch && blaslt_ != nullptr &&
+         !l.ssm_in.empty() &&
+         IsHipBlasLtMoeWeight(l.ssm_in.type) &&
+         l.ssm_in.rows == ch + vd && l.ssm_in.cols == c.hidden_size &&
+         ch % 256 == 0 && vd % 256 == 0 && c.hidden_size % 256 == 0 &&
+         c.ssm_conv_kernel == 4 && c.ssm_head_dim == 128;
+}
+
+bool Executor::CanUseHipBlasLtSsmOut(const DeviceLayer& l,
+                                     std::uint32_t n_tokens) const {
+  const Config& c = config();
+  const std::uint32_t min_tok =
+      (l.ssm_out.f16_merged_data != nullptr)
+          ? std::min(HipBlasLtMoeMinTokens(), LoraF16CacheMinTokens())
+          : HipBlasLtMoeMinTokens();
+  return HipBlasLtDenseF16ForLora(l.ssm_out) && !capturing_ &&
+         n_tokens >= min_tok &&
+         n_tokens <= options_.max_batch && blaslt_ != nullptr &&
+         IsHipBlasLtMoeWeight(l.ssm_out.type) &&
+         l.ssm_out.rows == c.hidden_size && l.ssm_out.cols == c.SsmValueDim() &&
+         ((l.ssm_out.rows == 2048 && l.ssm_out.cols == 4096) ||
+          (l.ssm_out.rows == 2560 && l.ssm_out.cols == 6144)) &&
+         static_cast<std::size_t>(l.ssm_out.rows) * l.ssm_out.cols <=
+             std::size_t{kMoeBlasLtChunkExperts} * 2U * c.expert_ff *
+                 c.hidden_size;
+}
+
+bool Executor::CanUseHipBlasLtAttnQkv(const DeviceLayer& l,
+                                      std::uint32_t n_tokens) const {
+  const Config& c = config();
+  const std::uint32_t min_tok =
+      (l.attn_qkv.f16_merged_data != nullptr)
+          ? std::min(HipBlasLtMoeMinTokens(), LoraF16CacheMinTokens())
+          : HipBlasLtMoeMinTokens();
+  return HipBlasLtDenseF16ForLora(l.attn_qkv) && !capturing_ &&
+         n_tokens >= min_tok &&
+         n_tokens <= options_.max_batch && blaslt_ != nullptr &&
+         !l.attn_qkv.empty() &&
+         IsHipBlasLtMoeWeight(l.attn_qkv.type) &&
+         l.attn_qkv.cols == c.hidden_size && c.hidden_size % 256 == 0 &&
+         l.attn_qkv.rows >= 2 * (c.num_heads + c.num_kv_heads) * c.head_dim;
+}
+
+bool Executor::CanUseHipBlasLtAttnOut(const DeviceLayer& l,
+                                      std::uint32_t n_tokens) const {
+  const Config& c = config();
+  const std::uint32_t min_tok =
+      (l.attn_out.f16_merged_data != nullptr)
+          ? std::min(HipBlasLtMoeMinTokens(), LoraF16CacheMinTokens())
+          : HipBlasLtMoeMinTokens();
+  return HipBlasLtDenseF16ForLora(l.attn_out) && !capturing_ &&
+         n_tokens >= min_tok &&
+         n_tokens <= options_.max_batch && blaslt_ != nullptr &&
+         IsHipBlasLtMoeWeight(l.attn_out.type) &&
+         l.attn_out.rows == c.hidden_size &&
+         l.attn_out.cols == c.AttentionQDim() && l.attn_out.cols % 256 == 0 &&
+         static_cast<std::size_t>(l.attn_out.rows) * l.attn_out.cols <=
+             std::size_t{kMoeBlasLtChunkExperts} * 2U * c.expert_ff *
+                 c.hidden_size;
+}
+
+bool Executor::CanUseHipBlasLtSmallF32(const DeviceTensor& w,
+                                       std::uint32_t n_tokens) const {
+  const Config& c = config();
+  return HipBlasLtDenseF16Enabled() && !capturing_ &&
+         n_tokens >= HipBlasLtMoeMinTokens() && n_tokens <= scratch_rows_ &&
+         blaslt_ != nullptr && w.type == GgmlType::kF32 && w.rows > 0 &&
+         w.rows <= 512 && w.cols == c.hidden_size;
+}
+
+bool Executor::EnsureMoeBlasLtScratch(std::string* error_msg) const {
+  const Config& c = config();
+  // MALL-hot 4-expert chunk: GU = 4*1024*2048*2B = 16 MiB (< 32 MiB MALL),
+  // DN = 4*2048*512*2B = 8 MiB reuses the same 16 MiB buffer!
+  const std::size_t need =
+      std::size_t{kMoeBlasLtChunkExperts} * 2U * c.expert_ff * c.hidden_size;
+  if (moe_w_buf_[0] == nullptr || moe_w_buf_elems_ < need) {
+    if (moe_w_buf_[0] != nullptr) {
+      (void)hipFree(moe_w_buf_[0]);
+      moe_w_buf_[0] = nullptr;
+    }
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&moe_w_buf_[0]),
+                         need * sizeof(__half)),
+               "MoE BlasLt weight scratch", error_msg)) {
+      return false;
+    }
+    moe_w_buf_elems_ = need;
+  }
+  if (!moe_blaslt_tuned_ && blaslt_ != nullptr) {
+    moe_blaslt_tuned_ = true;
+    const int ff = static_cast<int>(c.expert_ff);
+    const int h = static_cast<int>(c.hidden_size);
+    for (int bn : {32, 64, 128, 256, 448, 768, 1536, 4096}) {
+      blaslt_->TuneF16Shape(2 * ff, bn, h);
+      blaslt_->TuneF16Shape(h, bn, ff);
+    }
+    if (HcF16DownEnabled() && c.hc_low_rank > 0 && c.HcDim() > 0) {
+      for (int bn : {768, 1536, 4096}) {
+        blaslt_->TuneF16Shape(static_cast<int>(c.hc_low_rank), bn,
+                              static_cast<int>(c.HcDim()));
+      }
+    }
+    if (HipBlasLtDenseF16Enabled()) {
+      const int ch = static_cast<int>(c.SsmConvChannels());
+      const int vd = static_cast<int>(c.SsmValueDim());
+      const int qkv_m =
+          static_cast<int>(2 * (c.num_heads + c.num_kv_heads) * c.head_dim);
+      for (int bn : {768, 1536, 4096}) {
+        blaslt_->TuneF16Shape(ch, bn, h);
+        blaslt_->TuneF16Shape(vd, bn, h);
+        blaslt_->TuneF16Shape(h, bn, vd);
+        blaslt_->TuneF16Shape(qkv_m, bn, h);
+      }
+    }
+  }
+  return true;
+}
+
+bool Executor::MoeExpertsBlasLt(const DeviceLayer& l, const float* x,
+                                float* out, std::uint32_t n_tokens,
+                                std::string* error_msg) const {
+  if (!EnsureMoeBlasLtScratch(error_msg)) return false;
+  const Config& c = config();
+  const std::uint32_t E = c.num_experts;
+  const std::uint32_t H = c.hidden_size;
+  const std::uint32_t F = c.expert_ff;
+  const std::uint32_t used = c.num_experts_used;
+  const std::uint32_t slots = n_tokens * used;
+
+  if (!(half_src_ == x && half_rows_ == n_tokens && half_cols_ == H &&
+        !half_bf16_)) {
+    NarrowActivations(x, s_.x_half, false,
+                      static_cast<std::size_t>(n_tokens) * H, stream_);
+    half_src_ = x;
+    half_rows_ = n_tokens;
+    half_cols_ = H;
+    half_bf16_ = false;
+  }
+  const auto* x_half = static_cast<const __half*>(s_.x_half);
+
+  std::int32_t* off_host = tiles_host_;
+  off_host[0] = 0;
+  for (std::uint32_t e = 0; e < E; ++e) {
+    off_host[e + 1] = off_host[e] + static_cast<std::int32_t>(counts_host_[e]);
+  }
+  if (!Check(hipMemcpyAsync(s_.routed_bounds, off_host,
+                            static_cast<std::size_t>(E + 1) *
+                                sizeof(std::int32_t),
+                            hipMemcpyHostToDevice, stream_),
+             "MoE BlasLt offsets upload", error_msg)) {
+    return false;
+  }
+
+  auto* down_sorted = reinterpret_cast<__half*>(s_.down_e);
+  auto* x_sorted = down_sorted + static_cast<std::size_t>(slots) * H;
+  auto* gu_chunk = reinterpret_cast<__half*>(s_.gate_e);
+  auto* up_chunk = reinterpret_cast<__half*>(s_.up_e);
+
+  static const bool subprof = [] {
+    const char* v = std::getenv("GUFO_MOE_SUBPROF");
+    return v != nullptr && v[0] == '1';
+  }();
+  static int subprof_layer_cnt = 0;
+  const bool do_sp = subprof && (subprof_layer_cnt++ % 40 == 1);
+  hipEvent_t sp_a = nullptr, sp_b = nullptr;
+  float sp_gather = 0, sp_deq_gu = 0, sp_gu = 0, sp_swi = 0, sp_deq_dn = 0,
+        sp_dn = 0, sp_epi = 0;
+  auto sp_tic = [&]() { if (do_sp) (void)hipEventRecord(sp_a, stream_); };
+  auto sp_toc = [&](float& acc) {
+    if (!do_sp) return;
+    (void)hipEventRecord(sp_b, stream_);
+    (void)hipEventSynchronize(sp_b);
+    float ms = 0;
+    (void)hipEventElapsedTime(&ms, sp_a, sp_b);
+    acc += ms;
+  };
+  if (do_sp) { (void)hipEventCreate(&sp_a); (void)hipEventCreate(&sp_b); }
+
+  sp_tic();
+  MoeCompactExactAndGatherF16(s_.ids, s_.routed_bounds, s_.routed_cursors,
+                              s_.rows_token, s_.rows_slot, x_half, x_sorted,
+                              n_tokens, used, E, H, stream_);
+  sp_toc(sp_gather);
+
+  const int gate_gt = static_cast<int>(l.ffn_gate_exps.type);
+  const int down_gt = static_cast<int>(l.ffn_down_exps.type);
+  const std::size_t down_exp_bytes =
+      static_cast<std::size_t>(H) * QuantRowBytes(l.ffn_down_exps.type, F);
+  __half* w_buf = moe_w_buf_[0];
+
+  for (std::uint32_t e0 = 0; e0 < E; e0 += kMoeBlasLtChunkExperts) {
+    const std::uint32_t e_cnt = std::min(kMoeBlasLtChunkExperts, E - e0);
+    const std::uint32_t chunk_off = static_cast<std::uint32_t>(off_host[e0]);
+    const std::uint32_t chunk_rows =
+        static_cast<std::uint32_t>(off_host[e0 + e_cnt] - off_host[e0]);
+    if (chunk_rows == 0) continue;
+
+    // Phase 1: Dequant 4 experts Gate+Up (16 MiB, stays in 32 MiB MALL!) -> GEMM
+    sp_tic();
+    if (!DequantGateUpChunkToF16(l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                                 gate_gt, w_buf, e0, e_cnt, F, H, stream_)) {
+      AssignError(error_msg, "MoE Gate+Up F16 dequant failed");
+      return false;
+    }
+    sp_toc(sp_deq_gu);
+
+    sp_tic();
+    for (std::uint32_t i = 0; i < e_cnt; ++i) {
+      const std::uint32_t cnt = counts_host_[e0 + i];
+      if (cnt == 0) continue;
+      const std::size_t abs_off = static_cast<std::size_t>(off_host[e0 + i]);
+      const std::size_t rel_off = abs_off - chunk_off;
+      if (!blaslt_->GemmF16(w_buf + static_cast<std::size_t>(i) * 2U * F * H,
+                            x_sorted + abs_off * H, gu_chunk + rel_off * 2U * F,
+                            static_cast<int>(2U * F), static_cast<int>(cnt),
+                            static_cast<int>(H), error_msg)) {
+        return false;
+      }
+    }
+    sp_toc(sp_gu);
+
+    // Phase 2: SwiGLU in MALL (gu_chunk -> up_chunk)
+    sp_tic();
+    SwigluInterleavedF16(gu_chunk, up_chunk, chunk_rows, F, stream_);
+    sp_toc(sp_swi);
+
+    // Phase 3: Dequant 4 experts Down (8 MiB, stays in 32 MiB MALL!) -> GEMM
+    sp_tic();
+    const auto* dn_src =
+        static_cast<const std::uint8_t*>(l.ffn_down_exps.data) +
+        static_cast<std::size_t>(e0) * down_exp_bytes;
+    if (!DequantRowsToF16(dn_src, down_gt, w_buf,
+                          static_cast<std::size_t>(e_cnt) * H, F, stream_)) {
+      AssignError(error_msg, "MoE Down F16 dequant failed");
+      return false;
+    }
+    sp_toc(sp_deq_dn);
+
+    sp_tic();
+    for (std::uint32_t i = 0; i < e_cnt; ++i) {
+      const std::uint32_t cnt = counts_host_[e0 + i];
+      if (cnt == 0) continue;
+      const std::size_t abs_off = static_cast<std::size_t>(off_host[e0 + i]);
+      const std::size_t rel_off = abs_off - chunk_off;
+      if (!blaslt_->GemmF16(w_buf + static_cast<std::size_t>(i) * H * F,
+                            up_chunk + rel_off * F, down_sorted + abs_off * H,
+                            static_cast<int>(H), static_cast<int>(cnt),
+                            static_cast<int>(F), error_msg)) {
+        return false;
+      }
+    }
+    sp_toc(sp_dn);
+  }
+
+  if (!JoinSide(error_msg)) return false;
+  moe_pending_ = (out == s_.block_out);
+  moe_indexed_ = moe_pending_;
+  if (!moe_pending_) {
+    if (const auto shexp_half = std::exchange(shexp_out_half_, HcRow::F32);
+        shexp_half != HcRow::F32) {
+      const std::size_t elems = static_cast<std::size_t>(n_tokens) * H;
+      auto* tmp = reinterpret_cast<std::uint16_t*>(s_.gate_e);
+      (void)hipMemcpyAsync(tmp, s_.shexp_out, elems * sizeof(std::uint16_t),
+                           hipMemcpyDeviceToDevice, stream_);
+      if (shexp_half == HcRow::F16)
+        WidenF16ToF32(reinterpret_cast<const __half*>(tmp), s_.shexp_out, elems, stream_);
+      else
+        WidenBf16ToF32(tmp, s_.shexp_out, elems, stream_);
+    }
+    sp_tic();
+    MoeEpilogueIndexedVec4F16(down_sorted, s_.rows_slot, s_.weights, s_.shexp_out,
+                              s_.router + E, E + 1, out, n_tokens, used, H,
+                              stream_);
+    sp_toc(sp_epi);
+  }
+  if (do_sp) {
+    const float tot = sp_gather + sp_deq_gu + sp_gu + sp_swi + sp_deq_dn + sp_dn + sp_epi;
+    std::fprintf(stderr,
+      "[MOE_SUBPROF] n=%u | gather=%.2f deq_gu=%.2f gu=%.2f swi=%.2f deq_dn=%.2f dn=%.2f epi=%.2f | sum=%.2fms (40x=%.0fms)\n",
+      n_tokens, sp_gather, sp_deq_gu, sp_gu, sp_swi, sp_deq_dn, sp_dn, sp_epi, tot, 40.0f * tot);
+    (void)hipEventDestroy(sp_a);
+    (void)hipEventDestroy(sp_b);
+  }
+  return true;
 }
 
 bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
@@ -4025,6 +5727,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
+  const auto rh_t0 = std::chrono::steady_clock::now();
   if (!RouteHints(n_tokens, error_msg)) {
     const auto index = LayerHandle(l).index();
     if (error_msg)
@@ -4033,11 +5736,29 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                         : " (layer " + std::to_string(index) + ")";
     return false;
   }
+  if (CanUseHipBlasLtMoe(l, n_tokens) && counts_tokens_ == n_tokens) {
+    return MoeExpertsBlasLt(l, x, out, n_tokens, error_msg);
+  }
   // Tiled batches take the WMMA route: assignments compacted by expert
   // into 16-row padded buckets, token rows narrowed to F16 once, then the
   // F16 matrix-core GEMM per (expert, row tile).
+  const auto rh_t1 = std::chrono::steady_clock::now();
   const bool wmma_experts = WmmaExperts(l, n_tokens);
   if (wmma_experts) {
+    static const bool wsp_env = [] {
+      const char* v = std::getenv("GUFO_SUBPROF");
+      return v != nullptr && v[0] == '1';
+    }();
+    static int wsp_cnt = 0;
+    const bool wsp = wsp_env && n_tokens >= 4096 && (wsp_cnt++ % 40 == 1);
+    if (wsp) {
+      const double rh_ms =
+          std::chrono::duration<double, std::milli>(rh_t1 - rh_t0).count();
+      std::fprintf(stderr, "[MOE_RH] n=%u route_hints_host=%.2fms\n", n_tokens,
+                   rh_ms);
+    }
+    hipEvent_t we[4]{};
+    if (wsp) { for (auto& e : we) (void)hipEventCreate(&e); (void)hipEventRecord(we[0], stream_); }
     RoutedCompact(s_.ids, s_.expert_counts, s_.routed_bounds, s_.routed_cursors,
                   s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
                   stream_);
@@ -4057,48 +5778,76 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // Prefill pairs the gate/up projections and applies SwiGLU without
     // materializing the gate; decode-time batches keep separate projections.
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
+    if (wsp) (void)hipEventRecord(we[1], stream_);
     const WeightType gate_type = l.ffn_gate_exps.type == GgmlType::kQ5_K
                                      ? WeightType::kQ5_K
                                      : WeightType::kQ4_K;
-    const bool gated_ok =
-        routed_wide_tiles_ != 0
-            ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
-                                 gate_type, x_half, s_.routed_tiles,
-                                 routed_wide_tiles_, s_.routed_bounds,
-                                 s_.rows_token, s_.rows_slot, up_half,
-                                 c.expert_ff, c.hidden_size, stream_)
-            : (RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half,
-                             s_.routed_tiles, routed_n_tiles_,
-                             routed_tile_rows_, s_.routed_bounds, s_.rows_token,
-                             s_.rows_slot, nullptr, s_.gate_e, nullptr,
-                             c.expert_ff, c.hidden_size, stream_) &&
-               RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half,
-                             s_.routed_tiles, routed_n_tiles_,
-                             routed_tile_rows_, s_.routed_bounds, s_.rows_token,
-                             s_.rows_slot, s_.gate_e, nullptr, up_half,
-                             c.expert_ff, c.hidden_size, stream_));
-    if (!gated_ok) {
-      AssignError(error_msg, "routed F16 gate/up GEMM failed");
-      return false;
+    // At most 15 padding rows per expert. The existing FP32 workspace
+    // holds twice the unpadded slot count when used as FP16.
+    if (routed_wide_tiles_ && n_tokens >= 2048 && n_tokens <= 4096 &&
+        c.hidden_size == 2048 && c.expert_ff == 512 && c.num_experts == 256 &&
+        used == 8 && gate_type == WeightType::kQ4_K &&
+        l.ffn_down_exps.type == GgmlType::kQ4_K && pp::Enabled()) {
+      RoutedCompactQ4K(
+          l.ffn_gate_exps.data, l.ffn_up_exps.data, l.ffn_down_exps.data,
+          x_half, s_.routed_tiles, routed_wide_tiles_, s_.routed_bounds,
+          s_.rows_token, s_.rows_slot, up_half,
+          reinterpret_cast<__half*>(s_.down_e), stream_, wsp ? we[2] : nullptr);
+    } else {
+      const bool gated_ok =
+          routed_wide_tiles_ != 0
+              ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                                   gate_type, x_half, s_.routed_tiles,
+                                   routed_wide_tiles_, s_.routed_bounds,
+                                   s_.rows_token, s_.rows_slot, up_half,
+                                   c.expert_ff, c.hidden_size, stream_)
+              : (RoutedF16Gemm(l.ffn_gate_exps.data, gate_type, x_half,
+                               s_.routed_tiles, routed_n_tiles_,
+                               routed_tile_rows_, s_.routed_bounds,
+                               s_.rows_token, s_.rows_slot, nullptr, s_.gate_e,
+                               nullptr, c.expert_ff, c.hidden_size, stream_) &&
+                 RoutedF16Gemm(l.ffn_up_exps.data, gate_type, x_half,
+                               s_.routed_tiles, routed_n_tiles_,
+                               routed_tile_rows_, s_.routed_bounds,
+                               s_.rows_token, s_.rows_slot, s_.gate_e, nullptr,
+                               up_half, c.expert_ff, c.hidden_size, stream_));
+      if (!gated_ok) {
+        AssignError(error_msg, "routed F16 gate/up GEMM failed");
+        return false;
+      }
+      if (wsp)
+        (void)hipEventRecord(we[2], stream_);
+      const WeightType down_type =
+          l.ffn_down_exps.type == GgmlType::kQ4_K   ? WeightType::kQ4_K
+          : l.ffn_down_exps.type == GgmlType::kQ8_0 ? WeightType::kQ8_0
+          : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
+                                                    : WeightType::kQ5_1;
+      // Prefill takes the gate/up map's 128-token tiles: each wave decodes its
+      // rows' weights once for up to 128 tokens.
+      const bool wide_down = routed_wide_tiles_ != 0;
+      // The down projection's rows are F16 too: the epilogue reads half the
+      // bytes of the largest routed intermediate.
+      if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
+                         s_.routed_tiles,
+                         wide_down ? routed_wide_tiles_ : routed_n_tiles_,
+                         wide_down ? 128 : routed_tile_rows_, s_.routed_bounds,
+                         s_.rows_slot, s_.rows_slot, nullptr, nullptr,
+                         reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                         c.expert_ff, stream_)) {
+        AssignError(error_msg, "routed F16 down GEMM failed");
+        return false;
+      }
     }
-    const WeightType down_type =
-        l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
-        : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
-                                                  : WeightType::kQ5_1;
-    // Prefill takes the gate/up map's 128-token tiles: each wave decodes its
-    // rows' weights once for up to 128 tokens.
-    const bool wide_down = routed_wide_tiles_ != 0;
-    // The down projection's rows are F16 too: the epilogue reads half the
-    // bytes of the largest routed intermediate.
-    if (!RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
-                       s_.routed_tiles,
-                       wide_down ? routed_wide_tiles_ : routed_n_tiles_,
-                       wide_down ? 128 : routed_tile_rows_, s_.routed_bounds,
-                       s_.rows_slot, s_.rows_slot, nullptr, nullptr,
-                       reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
-                       c.expert_ff, stream_)) {
-      AssignError(error_msg, "routed F16 down GEMM failed");
-      return false;
+    if (wsp) {
+      (void)hipEventRecord(we[3], stream_);
+      (void)hipEventSynchronize(we[3]);
+      float a=0, b=0, c0=0;
+      (void)hipEventElapsedTime(&a, we[0], we[1]);
+      (void)hipEventElapsedTime(&b, we[1], we[2]);
+      (void)hipEventElapsedTime(&c0, we[2], we[3]);
+      std::fprintf(stderr, "[WMMA_MOE_SUBPROF] n=%u wide_tiles=%u | compact=%.2f pair_gu=%.2f down=%.2f | sum=%.2fms (40x=%.0fms)\n",
+                   n_tokens, routed_wide_tiles_, a, b, c0, a+b+c0, 40.0f*(a+b+c0));
+      for (auto& e : we) (void)hipEventDestroy(e);
     }
   } else {
     if (!GatedExperts(l.ffn_gate_exps, l.ffn_up_exps, x, s_.ids, s_.gate_e,
@@ -4122,10 +5871,23 @@ void Executor::MoeEpilogueRows(float* out, std::uint32_t n_tokens,
                                bool half_down) const {
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
+  if (!(half_down && out == s_.block_out) &&
+      shexp_out_half_ != HcRow::F32) {
+    const auto shexp_half = std::exchange(shexp_out_half_, HcRow::F32);
+    const std::size_t elems = static_cast<std::size_t>(n_tokens) * c.hidden_size;
+    auto* tmp = reinterpret_cast<std::uint16_t*>(s_.gate_e);
+    (void)hipMemcpyAsync(tmp, s_.shexp_out, elems * sizeof(std::uint16_t),
+                         hipMemcpyDeviceToDevice, stream_);
+    if (shexp_half == HcRow::F16)
+      WidenF16ToF32(reinterpret_cast<const __half*>(tmp), s_.shexp_out, elems, stream_);
+    else
+      WidenBf16ToF32(tmp, s_.shexp_out, elems, stream_);
+  }
   if (half_down) {
     // The combine that follows folds this epilogue into its own pass when
     // it takes the F16 route (Combine); otherwise it runs here.
     moe_pending_ = out == s_.block_out;
+    moe_indexed_ = false;
     if (!moe_pending_) {
       MoeEpilogueVec4F16(reinterpret_cast<const __half*>(s_.down_e), s_.weights,
                          s_.shexp_out, s_.router + c.num_experts,
@@ -4202,12 +5964,36 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
   const std::uint32_t rows = draft != nullptr
                                  ? prefix + speculative::kDraftVocabExtraRows
                                  : model_->output().rows;
-  if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
-      !(draft != nullptr
-            ? DraftLogits(*draft, s_.mixed, s_.logits, token && !candidates,
-                          error_msg)
-            : Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg))) {
+  if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg)) {
     return false;
+  }
+  const float sketch_margin =
+      candidates ? kDraftSketchSampledMargin : kDraftSketchMargin;
+  if (draft != nullptr) {
+    if (!DraftLogits(*draft, s_.mixed, s_.logits, true, error_msg,
+                     sketch_margin)) {
+      return false;
+    }
+  } else {
+    const auto& out_w = !model_->output_q4k().empty() ? model_->output_q4k()
+                                                      : model_->output();
+    const auto& sketch = model_->draft_sketch();
+    if (sketch.codes != nullptr && sketch.rows >= out_w.rows &&
+        out_w.type == GgmlType::kQ4_K && out_w.format_state == nullptr &&
+        out_w.cols <= 3072) {
+      Q8Input q;
+      if (!Quantize(s_.mixed, 1, out_w.cols, &q, error_msg))
+        return false;
+      if (q4n_mmq_q4_K_sketch_vec_preq(
+              sketch.codes, sketch.scales, sketch.row_scales, out_w.data,
+              q.data, s_.logits, sketch.counters, static_cast<int>(out_w.rows),
+              static_cast<int>(out_w.cols), sketch_margin, stream_) != 0) {
+        AssignError(error_msg, "Q4_K full draft head sketch failed");
+        return false;
+      }
+    } else if (!Dense(out_w, s_.mixed, s_.logits, 1, error_msg)) {
+      return false;
+    }
   }
   const auto count = std::min<std::uint32_t>(rows, kMtpCandidates);
   if (candidates) {
@@ -4343,7 +6129,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        std::uint32_t n_logits, float* logits, ForwardMode mode,
                        std::string* error_msg,
                        std::span<PrefillCheckpoint* const> checkpoints,
-                       std::span<const std::int32_t> next) const {
+                       std::span<const std::int32_t> next,
+                       InGraphVerify in_graph_verify) const {
   // Only this call's PLE layer, or its first layer hook, may start the
   // prefetch of `next`.
   struct NextHint {
@@ -4357,10 +6144,14 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (mode == ForwardMode::kPrefill) {
     prefetch_next_ = next;
   }
+  if (!DrainPendingVerify(error_msg)) {
+    return false;
+  }
   const bool speculative = mode == ForwardMode::kVerify;
   PrefillPhase phase(mode == ForwardMode::kPrefill);
   selected_logits_ = nullptr;
   wide_rows_ = 0;
+  ++logits_gen_;
   DropReadyQ8();
   const Config& c = config();
   const auto n = static_cast<std::uint32_t>(tokens.size());
@@ -4445,7 +6236,13 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         // The next forward must not reuse this pass's deferred scratch.
         executor->defer_residual_ = false;
         executor->res_deferred_ = false;
+        executor->block_out_half_ = HcRow::F32;
+        executor->shexp_out_half_ = HcRow::F32;
         executor->moe_pending_ = false;
+        executor->moe_indexed_ = false;
+        executor->xn_q8_skipped_ = false;
+        executor->res_bf16_ = false;
+        executor->half_bf16_ = false;
         executor->DropReadyQ8();
       }
     }
@@ -4508,6 +6305,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     return false;
   const bool flush = chain && (session.chain_rows_ + n > kGdnChainRows ||
                                control_host_->gdn_keep != 0);
+  const bool use_tree = !prefill_phase && speculative && chain &&
+                        session.tree_active_ && n >= 2 && n <= kVecBatch;
+  control_host_->tree = use_tree ? session.tree_words_host_ : TreeTopologyWords{};
   control_host_->gdn_chain = {chain ? session.gdn_conv_pending_ : 0,
                               session.chain_start_,
                               chain ? session.chain_rows_ : 0, flush};
@@ -4516,13 +6316,16 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   struct GdnKeepScope {
     const std::uint32_t*& word;
     const GdnChainWords*& chain;
+    const TreeTopologyWords*& tree;
     ~GdnKeepScope() {
       word = nullptr;
       chain = nullptr;
+      tree = nullptr;
     }
-  } gdn_keep_scope{gdn_keep_, gdn_chain_};
+  } gdn_keep_scope{gdn_keep_, gdn_chain_, tree_words_};
   gdn_keep_ = lazy_gdn ? &session.control_->gdn_keep : nullptr;
   gdn_chain_ = chain ? &session.control_->gdn_chain : nullptr;
+  tree_words_ = use_tree ? &session.control_->tree : nullptr;
   gdn_table_ = session.rollback_table_;
   gdn_layers_ = session.linear_.data();
   // Sparse selection only changes the result once a query can see more
@@ -4538,17 +6341,85 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const bool graph = !prefill_phase && n <= kVecBatch &&
                      pool_grid <= graph_pool_grid &&
                      session.position_ >= session.VisionLayout().PrefixLength();
+  const LoopAdapter* loop_ad_fwd = model_->loop_adapter();
+  bool want_el_skip = false;
+  if (prefill_phase) {
+    session.echolock_burst_ =
+        loop_ad_fwd ? loop_ad_fwd->echolock_burst_lock : 1;
+    session.echolock_halted_ = false;
+    session.echolock_p2_synced_ = false;
+  } else if (loop_ad_fwd != nullptr && loop_ad_fwd->num_passes == 3 &&
+             loop_ad_fwd->echolock_mode >= 1) {
+    const bool allow_skip =
+        (!speculative || (loop_ad_fwd->echolock_mode >= 2 && chain));
+    if (session.echolock_burst_ > 0) {
+      --session.echolock_burst_;
+      session.echolock_halted_ = false;
+    } else if (session.echolock_sr_clean_ < loop_ad_fwd->echolock_tau_sr &&
+               session.echolock_exit_cos_ >= loop_ad_fwd->echolock_tau_cos) {
+      session.echolock_halted_ = allow_skip;
+      want_el_skip = allow_skip;
+    } else {
+      session.echolock_halted_ = false;
+      session.echolock_burst_ =
+          std::max(0, loop_ad_fwd->echolock_burst_lock - 1);
+    }
+  }
+  if (want_el_skip && !session.echolock_p2_synced_ && chain) {
+    // One-time Pass 1 -> Pass 2 GDN state & ring sync when entering halted regime
+    const std::size_t st_bytes =
+        GdnRollbackRowFloats(0, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim) * sizeof(float);
+    const std::size_t cv_bytes =
+        static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels() * sizeof(float);
+    const std::size_t rg_bytes =
+        kGdnChainSlots * GdnRollbackRowFloats(1, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim) * sizeof(float);
+    for (std::uint32_t m = 0; m < 12; ++m) {
+      const std::uint32_t sil = 28u + (m / 3u) * 4u + (m % 3u);
+      const std::uint32_t dil = sil + 16u;
+      const auto& sl = session.linear_[sil];
+      auto& dl = session.linear_[dil];
+      LaunchLoopCopyBytes(dl.state, sl.state, st_bytes, stream_);
+      LaunchLoopCopyBytes(dl.conv_state, sl.conv_state, cv_bytes, stream_);
+      if (sl.ring && dl.ring) {
+        LaunchLoopCopyBytes(dl.ring, sl.ring, rg_bytes, stream_);
+      }
+      for (std::uint32_t r = 0; r < 7; ++r) {
+        if (sl.conv_snapshots.rows[r] && dl.conv_snapshots.rows[r]) {
+          LaunchLoopCopyBytes(dl.conv_snapshots.rows[r], sl.conv_snapshots.rows[r], cv_bytes, stream_);
+        }
+      }
+    }
+    session.echolock_p2_synced_ = true;
+  } else if (!want_el_skip && !prefill_phase) {
+    session.echolock_p2_synced_ = false;
+  }
+  struct EchoLockPassScope {
+    bool& flag;
+    bool prev;
+    ~EchoLockPassScope() { flag = prev; }
+  } el_scope{echolock_skip_pass2_, echolock_skip_pass2_};
+  echolock_skip_pass2_ = want_el_skip;
+  const InGraphVerify active_igv =
+      (speculative && n_logits > 0 && n_logits <= 8 && logits == nullptr &&
+       InGraphVerifyReady(in_graph_verify))
+          ? in_graph_verify
+          : InGraphVerify::kNone;
   const std::uint64_t key = static_cast<std::uint64_t>(n) |
                             (static_cast<std::uint64_t>(n_logits) << 16) |
                             (static_cast<std::uint64_t>(speculative) << 32) |
                             (static_cast<std::uint64_t>(sparse) << 33) |
                             (std::uint64_t{logits != nullptr} << 34) |
-                            (std::uint64_t{chain} << 36);
+                            (std::uint64_t{chain} << 36) |
+                            (std::uint64_t{want_el_skip} << 38) |
+                            (std::uint64_t{use_tree} << 39) |
+                            (static_cast<std::uint64_t>(active_igv) << 41);
   // PLE first consumes the disk rows at its injection layer. Queue the
   // preceding layers before waiting, including on captured graph replay.
   // Both pieces use the same stream and arithmetic as the unsplit graph.
   const std::uint32_t first_layer =
-      graph && c.ple_layer > 0 ? static_cast<std::uint32_t>(c.ple_layer) : 0;
+      (!ple_vram_ && graph && c.ple_layer > 0)
+          ? static_cast<std::uint32_t>(c.ple_layer)
+          : 0;
   if (first_layer > 0) {
     const auto prefix = [&] {
       return ForwardBody(session, n, 0, false, speculative, sparse, start_pos,
@@ -4559,19 +6430,43 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       return false;
     }
   }
+  const bool prof = PhaseProfileEnabled() && !prefill_phase;
+  const auto t_ple0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const auto body = [&] {
     return ForwardBody(session, n, n_logits, logits != nullptr, speculative,
                        sparse, start_pos, graph ? graph_pool_grid : pool_grid,
                        first_layer, c.num_layers, error_msg, checkpoints,
-                       graph);
+                       graph && !ple_vram_, active_igv);
   };
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
   if (graph && ple_pending_ && !WaitPle(error_msg)) {
     return false;
   }
-  if (!Run(session, key, graph, body, error_msg)) {
+  static const bool async_verify_enabled = [] {
+    const char* e = std::getenv("GUFO_ASYNC_VERIFY");
+    return e != nullptr && std::string_view(e) != "0";
+  }();
+  const bool defer_verify_sync = async_verify_enabled && !prefill_phase &&
+                                 speculative && n_logits > 0 &&
+                                 logits == nullptr && loop_ad_fwd == nullptr &&
+                                 active_igv == InGraphVerify::kNone;
+  const auto t_body0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const bool was_graph_hit = graph && session.graphs_.contains(key);
+  if (!Run(session, key, graph && !OpProfEnabled(), body, error_msg, !defer_verify_sync)) {
     return false;
+  }
+  if (defer_verify_sync) {
+    verify_stream_pending_ = true;
+  }
+  const auto t_body1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  if (prof) {
+    auto& st = GetFwdProf();
+    st.calls += 1;
+    st.total_n += n;
+    if (was_graph_hit) st.graph_hits += 1;
+    st.ple_us += std::chrono::duration<double, std::micro>(t_body0 - t_ple0).count();
+    st.body_us += std::chrono::duration<double, std::micro>(t_body1 - t_body0).count();
   }
   if (chain) {
     if (flush) {
@@ -4582,10 +6477,22 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     session.chain_rows_ += n;
   }
   session.chain_spec_ = chain && speculative;
+  if (!prefill_phase && loop_ad_fwd != nullptr &&
+      loop_ad_fwd->num_passes == 3 && loop_ad_fwd->echolock_mode >= 1 &&
+      loop_ad_fwd->h_echolock_stats != nullptr) {
+    session.echolock_sr_clean_ = loop_ad_fwd->h_echolock_stats[0];
+    session.echolock_exit_cos_ = loop_ad_fwd->h_echolock_stats[1];
+  }
   if (n_logits > 0 && logits != nullptr) {
+    const auto t_cp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::copy_n(logits_host_, static_cast<std::size_t>(n_logits) * c.vocab_size,
                 logits);
+    if (prof) {
+      const auto t_cp1 = std::chrono::steady_clock::now();
+      GetFwdProf().copy_us += std::chrono::duration<double, std::micro>(t_cp1 - t_cp0).count();
+    }
   }
+  if (prof) GetFwdProf().DumpIfReady();
 
   session.position_ += n;
   if (sparse) {
@@ -4595,10 +6502,21 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     // Every successor except the last one is already known. Consume it while
     // the trunk residual is still in shared scratch. MtpBody reads that
     // residual into xn before reusing res for the predictor output.
-    PrefillPhase draft_phase(false);
+    static const bool fast_mtp_pf = [] {
+      const char* e = std::getenv("GUFO_MTP_PREFILL_FAST");
+      return e == nullptr || std::string_view(e) != "0";
+    }();
+    PrefillPhase draft_phase(fast_mtp_pf);
+    const auto t_mtp0 = OpProfEnabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!MtpForward(session, tokens.subspan(1), 0, {.kv_only = true}, error_msg,
                     s_.res))
       return false;
+    if (OpProfEnabled() && n >= 256) {
+      (void)hipStreamSynchronize(stream_);
+      const double mtp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mtp0).count();
+      std::fprintf(stderr, "[PP_MTP_KV] n=%u mtp_kv=%.1fms\n", n, mtp_ms);
+      std::fflush(stderr);
+    }
   }
   pinned_inputs.completed = true;
   return true;
@@ -4638,6 +6556,15 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   const auto mixed_ready = mixed_q8_ready_;
   const auto pending = pending_combine_;
   const auto moe_pending = moe_pending_;
+  const auto moe_indexed = moe_indexed_;
+  const auto shexp_out_half = shexp_out_half_;
+  const auto block_out_half = block_out_half_;
+  const auto xn_q8_skipped = xn_q8_skipped_;
+  const auto res_bf16 = res_bf16_;
+  const auto half_bf16 = half_bf16_;
+  const auto moe_defer_ok = moe_defer_ok_;
+  const auto moe_vec_pending = moe_vec_pending_;
+  const auto counts_tokens = counts_tokens_;
   const auto defer = defer_residual_;
   const auto deferred = res_deferred_;
   const auto shexp_half = shexp_half_ready_;
@@ -4677,8 +6604,19 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
     parked.push_back({s_.block_out, kParked * c.hidden_size * sizeof(float)});
     parked.push_back({s_.hc_defer_w, kParked * c.hc_count * sizeof(float)});
   }
+  if (model_->loop_adapter() != nullptr) {
+    parked.push_back({s_.loop_anchor, kParked * c.HcDim() * sizeof(float)});
+    parked.push_back({s_.loop_s_prev, kParked * c.HcDim() * sizeof(float)});
+    parked.push_back({s_.loop_s0, kParked * c.HcDim() * sizeof(float)});
+    parked.push_back({s_.loop_mid, kParked * LoopAdapter::kMidFloatsPerRow * sizeof(float)});
+  }
   if (hook_park_ == nullptr) {
+    const std::size_t loop_extra =
+        model_->loop_adapter() != nullptr
+            ? kParked * (3 * c.HcDim() + LoopAdapter::kMidFloatsPerRow) * sizeof(float)
+            : 0;
     const std::size_t most =
+        loop_extra +
         kParked * (c.HcDim() * (sizeof(float) + sizeof(__half)) +
                    c.hc_count * HcInjectParts(c.hidden_size) * sizeof(float) +
                    c.hidden_size * sizeof(float) + c.hc_count * sizeof(float)) +
@@ -4688,12 +6626,11 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   }
   auto* at = static_cast<std::uint8_t*>(hook_park_);
   for (const auto& p : parked) {
-    if (!Check(hipMemcpyAsync(at, p.buffer, p.bytes, hipMemcpyDeviceToDevice,
-                              stream_),
-               "layer hook park", error_msg))
-      return false;
+    LaunchLoopCopyBytes(at, p.buffer, p.bytes, stream_);
     at += p.bytes;
   }
+  if (!Check(hipStreamSynchronize(stream_), "layer hook park sync", error_msg))
+    return false;
   // A pass ends with no deferred work; hand `between` that state. Moving the
   // hook out also keeps a decode inside it from yielding again.
   inject_fused_ = nullptr;
@@ -4703,6 +6640,24 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   defer_residual_ = false;
   res_deferred_ = false;
   shexp_half_ready_ = false;
+  moe_pending_ = false;
+  moe_indexed_ = false;
+  shexp_out_half_ = HcRow::F32;
+  block_out_half_ = HcRow::F32;
+  xn_q8_skipped_ = false;
+  res_bf16_ = false;
+  half_bf16_ = false;
+  moe_defer_ok_ = false;
+  moe_vec_pending_ = false;
+  counts_tokens_ = 0;
+  q8t_src_ = nullptr;
+  half_src_ = nullptr;
+  std::vector<std::uint32_t> saved_ple_rows;
+  if (ple_vram_ && c.ple_layer >= 0 && ple_rows_host_ != nullptr) {
+    const std::size_t total_ple =
+        static_cast<std::size_t>(options_.max_batch) * c.ple_heads;
+    saved_ple_rows.assign(ple_rows_host_, ple_rows_host_ + total_ple);
+  }
   auto hook = std::move(hook_);
   hook_ = {};
   {
@@ -4713,16 +6668,20 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
     hook();
   }
   hook_ = std::move(hook);
+  if (!saved_ple_rows.empty()) {
+    std::copy_n(saved_ple_rows.data(), saved_ple_rows.size(), ple_rows_host_);
+  }
   prefill_phase = phase;
   UseScratch(base);
+  if (!Check(hipStreamSynchronize(stream_), "layer hook pre-unpark sync", error_msg))
+    return false;
   at = static_cast<std::uint8_t*>(hook_park_);
   for (const auto& p : parked) {
-    if (!Check(hipMemcpyAsync(p.buffer, at, p.bytes, hipMemcpyDeviceToDevice,
-                              stream_),
-               "layer hook unpark", error_msg))
-      return false;
+    LaunchLoopCopyBytes(p.buffer, at, p.bytes, stream_);
     at += p.bytes;
   }
+  if (!Check(hipGetLastError(), "layer hook unpark", error_msg))
+    return false;
   xn_half_ = xn_half;
   inject_parts_ = inject_parts;
   inject_fused_ = inject_fused;
@@ -4731,6 +6690,15 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
   mixed_q8_ready_ = mixed_ready;
   pending_combine_ = pending;
   moe_pending_ = moe_pending;
+  moe_indexed_ = moe_indexed;
+  shexp_out_half_ = shexp_out_half;
+  block_out_half_ = block_out_half;
+  xn_q8_skipped_ = xn_q8_skipped;
+  res_bf16_ = res_bf16;
+  half_bf16_ = half_bf16;
+  moe_defer_ok_ = moe_defer_ok;
+  moe_vec_pending_ = moe_vec_pending;
+  counts_tokens_ = counts_tokens;
   defer_residual_ = defer;
   res_deferred_ = deferred;
   shexp_half_ready_ = shexp_half;
@@ -4753,10 +6721,24 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
 
 void Executor::CaptureDflash(
     std::uint32_t il, const float* res, std::uint32_t n, bool wide,
-    std::span<PrefillCheckpoint* const> checkpoints) const {
+    std::span<PrefillCheckpoint* const> checkpoints, bool from_mixed) const {
   const auto& layers = options_.dflash2_layers;
-  const auto it = std::find(layers.begin(), layers.end(), il);
-  if (it == layers.end() || n == 0)
+  int slot = -1;
+  if (const auto it = std::find(layers.begin(), layers.end(), il);
+      it != layers.end()) {
+    slot = static_cast<int>(it - layers.begin());
+  } else if (!wide && echolock_skip_pass2_ && model_->loop_adapter() != nullptr &&
+             model_->loop_adapter()->num_passes == 3 &&
+             model_->loop_adapter()->echolock_mode >= 2) {
+    if (il == 36) slot = 0;
+    else if (il == 40) slot = 1;
+  } else if (wide && prompt_split_active_ && model_->loop_adapter() != nullptr &&
+             model_->loop_adapter()->num_passes == 3) {
+    // K9.6 prompt_split_active_ dflash remap (Pass 0 -> slots 0, 1; Coda -> slots 2, 3, 4)
+    if (il == 20) slot = 0;
+    else if (il == 24) slot = 1;
+  }
+  if (slot < 0 || n == 0)
     return;
   DflashFeatures f;
   if (!wide) {
@@ -4791,13 +6773,102 @@ void Executor::CaptureDflash(
       row += hi - lo;
     }
   }
-  for (std::uint32_t i = 0; i < f.count; ++i)
-    d2::HcMean(stream_, res, static_cast<int>(f.ranges[i].first),
-               static_cast<int>(f.ranges[i].rows),
-               (wide ? dflash_wide_ : dflash_small_) +
-                   std::size_t{f.ranges[i].row} * d2::kFeat,
-               d2::kFeat, static_cast<int>(it - layers.begin()));
+  for (std::uint32_t i = 0; i < f.count; ++i) {
+    _Float16* dst = (wide ? dflash_wide_ : dflash_small_) +
+                    std::size_t{f.ranges[i].row} * d2::kFeat;
+    if (from_mixed)
+      d2::CopyF32ToF16Slot(stream_, res, static_cast<int>(f.ranges[i].first),
+                           static_cast<int>(f.ranges[i].rows), dst,
+                           d2::kFeat, slot);
+    else
+      d2::HcMean(stream_, res, static_cast<int>(f.ranges[i].first),
+                 static_cast<int>(f.ranges[i].rows), dst, d2::kFeat, slot);
+  }
   dflash_last_[wide ? 1 : 0] = f;
+}
+
+bool Executor::ApplyLoopBeforeLayer(std::uint32_t il, const Scratch& sc,
+                                    std::uint32_t rows, bool halt_t2,
+                                    bool record_echolock,
+                                    std::string* error_msg) const {
+  const LoopAdapter* ad = model_->loop_adapter();
+  if (ad == nullptr || rows == 0) return true;
+  const std::size_t vec_bytes =
+      static_cast<std::size_t>(rows) * LoopAdapter::kHcDim * sizeof(float);
+  auto* temp_bf16 = reinterpret_cast<std::uint16_t*>(sc.qkvz);
+  if (il == LoopAdapter::kCoreStart) {
+    DropReadyQ8();
+    LaunchLoopCopyBytes(sc.loop_anchor, sc.res, vec_bytes, stream_);
+    return Check(hipGetLastError(), "loop anchor save", error_msg);
+  }
+  if (il == LoopAdapter::kCoreEnd) {
+    DropReadyQ8();
+    LaunchLoopCopyBytes(sc.loop_s_prev, sc.res, vec_bytes, stream_);
+    if (ad->loop_cd_omega != 0.0f) {
+      LaunchLoopCopyBytes(sc.loop_s0, sc.res, vec_bytes, stream_);
+    }
+    const int slot = ad->GateSlot(1, halt_t2);
+    LaunchLoopWorkspaceEntry(*ad, slot, sc.loop_anchor,
+                             sc.loop_s_prev, sc.res, temp_bf16, sc.loop_mid,
+                             rows, stream_);
+    LaunchLoopPreprojectMixers(*ad, sc.loop_s_prev, temp_bf16, sc.loop_mid,
+                               rows, stream_);
+    return Check(hipGetLastError(), "loop pass 1 entry", error_msg);
+  }
+  const std::uint32_t coda_start = ad->CodaStart();
+  if (il == coda_start) {
+    DropReadyQ8();
+    if (ad->loop_cd_omega != 0.0f) {
+      LaunchLoopCdHidden(sc.loop_s0, sc.res, ad->loop_cd_omega,
+                         ad->loop_cd_outlier_thresh, ad->eps, rows, stream_);
+      return Check(hipGetLastError(), "loop cd hidden", error_msg);
+    }
+    return true;
+  }
+  if (il > LoopAdapter::kCoreEnd && il < coda_start) {
+    const std::uint32_t rel = il - LoopAdapter::kCoreStart;
+    const std::uint32_t pass_idx = rel / LoopAdapter::kCoreLen;
+    const std::uint32_t in_core = rel % LoopAdapter::kCoreLen;
+    if (pass_idx == 2 && in_core == 0 && record_echolock) {
+      // sc.loop_s_prev still holds Pass 0 output; sc.res holds Pass 1 output!
+      LaunchLoopEchoLockMetric(sc.loop_s_prev, sc.res, ad->d_echolock_stats,
+                               ad->eps, rows, stream_);
+    }
+    if (halt_t2 && pass_idx == 1) {
+      if (in_core == 3 || in_core == 7 || in_core == 11 || in_core == 15) {
+        DropReadyQ8();
+        const int m_idx = static_cast<int>(in_core / 4);
+        const float* mid_slice =
+            sc.loop_mid + static_cast<std::size_t>(m_idx) * rows * 128;
+        LaunchLoopApplyMixer(*ad, 2, m_idx, mid_slice, sc.res, rows, stream_);
+        return Check(hipGetLastError(), "loop t2 mixer", error_msg);
+      }
+      return true;
+    }
+    if (halt_t2 && pass_idx == 2) {
+      return true;
+    }
+    if (in_core == 0) {
+      DropReadyQ8();
+      LaunchLoopCopyBytes(sc.loop_s_prev, sc.res, vec_bytes, stream_);
+      const int slot = ad->GateSlot(pass_idx, false);
+      LaunchLoopWorkspaceEntry(*ad, slot, sc.loop_anchor, sc.loop_s_prev,
+                               sc.res, temp_bf16, sc.loop_mid, rows, stream_);
+      LaunchLoopPreprojectMixers(*ad, sc.loop_s_prev, temp_bf16, sc.loop_mid,
+                                 rows, stream_);
+      return Check(hipGetLastError(), "loop pass entry", error_msg);
+    }
+    if (in_core == 3 || in_core == 7 || in_core == 11 || in_core == 15) {
+      DropReadyQ8();
+      const int slot = ad->GateSlot(pass_idx, false);
+      const int m_idx = static_cast<int>(in_core / 4);
+      const float* mid_slice =
+          sc.loop_mid + static_cast<std::size_t>(m_idx) * rows * 128;
+      LaunchLoopApplyMixer(*ad, slot, m_idx, mid_slice, sc.res, rows, stream_);
+      return Check(hipGetLastError(), "loop mixer", error_msg);
+    }
+  }
+  return true;
 }
 
 bool Executor::ForwardBody(Session& session, std::uint32_t n,
@@ -4807,7 +6878,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                            std::uint32_t first_layer, std::uint32_t end_layer,
                            std::string* error_msg,
                            std::span<PrefillCheckpoint* const> checkpoints,
-                           bool embeddings_ready) const {
+                           bool embeddings_ready,
+                           InGraphVerify in_graph_verify) const {
   UseYarn(session);
   const Config& c = config();
   if (first_layer == 0) {
@@ -4829,7 +6901,47 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   PassCheckpoints pass_rows;
   for (const auto* checkpoint : checkpoints)
     pass_rows.tokens[pass_rows.count++] = checkpoint->tokens;
+  const LoopAdapter* body_loop = model_->loop_adapter();
+  const bool ps_active =
+      prefill_phase && !speculative && first_layer == 0 &&
+      end_layer == c.num_layers && body_loop != nullptr &&
+      body_loop->num_passes == 3 && body_loop->prompt_split_mode > 0 &&
+      n >= body_loop->prompt_split_min_tokens;
+  struct PromptSplitGuard {
+    bool& flag;
+    bool prev;
+    PromptSplitGuard(bool& f, bool v) : flag(f), prev(f) { flag = v; }
+    ~PromptSplitGuard() { flag = prev; }
+  } ps_guard(prompt_split_active_, ps_active);
+  const bool use_bf16_res =
+      Bf16ResEnabled() && prefill_phase && !speculative && !capturing_ &&
+      !dflash2() && !ps_active && !prompt_layer_hook_ && body_loop == nullptr &&
+      first_layer == 0 && end_layer == c.num_layers && wide_mixer_ &&
+      MatrixRows(n) && c.hc_count == 4 && c.hidden_size % 128 == 0 &&
+      c.hidden_size <= 2560 && n <= options_.max_batch;
+  struct ResBf16Guard {
+    bool& flag;
+    ~ResBf16Guard() { flag = false; }
+  } res_bf16_guard{res_bf16_};
+  const std::size_t res_elems = static_cast<std::size_t>(n) * c.HcDim();
+  const auto enter_bf16_res = [&]() {
+    if (!use_bf16_res || res_bf16_) return;
+    NarrowActivations(s_.res, s_.xn, /*bf16=*/true, res_elems, stream_);
+    (void)hipMemcpyAsync(s_.res, s_.xn, res_elems * sizeof(std::uint16_t),
+                         hipMemcpyDeviceToDevice, stream_);
+    res_bf16_ = true;
+  };
+  const auto exit_bf16_res = [&]() {
+    if (!res_bf16_) return;
+    (void)hipMemcpyAsync(s_.xn, s_.res, res_elems * sizeof(std::uint16_t),
+                         hipMemcpyDeviceToDevice, stream_);
+    WidenBf16ToF32(reinterpret_cast<const std::uint16_t*>(s_.xn), s_.res,
+                   res_elems, stream_);
+    res_bf16_ = false;
+  };
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
+  const bool op_prof = OpProfEnabled() && (n >= 256 || (!prefill_phase && n_logits > 0));
+  auto& op = GetOpProf();
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
       return false;
@@ -4838,26 +6950,172 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         !PromptLayer(il, n, &view, error_msg))
       return false;
     const DeviceLayer& l = *view;
+    if (c.IsPleLayer(il)) exit_bf16_res();
+    if (op_prof && c.IsPleLayer(il)) op.MarkStart(stream_);
     if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
                                  embeddings_ready, checkpoints)) {
       return false;
     }
+    const LoopAdapter* cur_loop = model_->loop_adapter();
+    if (ps_active && il == LoopAdapter::kCoreEnd) {
+      // K9.6 Prompt-Split State-Fork: replicate Pass 0 (12..27) KV/Indexer/BlockK
+      // and GDN (live + PrefillCheckpoints) into Pass 1 (28..43) and Pass 2 (44..59),
+      // then jump directly to Coda (il == 60).
+      PromptSplitKvForkArgs kv_fork{};
+      for (int m = 0; m < 4; ++m) {
+        const auto& sa = session.attention_[15 + 4 * m];
+        auto& d1 = session.attention_[31 + 4 * m];
+        auto& d2 = session.attention_[47 + 4 * m];
+        kv_fork.src_k[m] = sa.k_cache;
+        kv_fork.src_v[m] = sa.v_cache;
+        kv_fork.src_ik[m] = sa.index_k;
+        kv_fork.src_bk[m] = sa.block_k;
+        kv_fork.dst1_k[m] = d1.k_cache;
+        kv_fork.dst1_v[m] = d1.v_cache;
+        kv_fork.dst1_ik[m] = d1.index_k;
+        kv_fork.dst1_bk[m] = d1.block_k;
+        kv_fork.dst2_k[m] = d2.k_cache;
+        kv_fork.dst2_v[m] = d2.v_cache;
+        kv_fork.dst2_ik[m] = d2.index_k;
+        kv_fork.dst2_bk[m] = d2.block_k;
+      }
+      kv_fork.start_pos = start_pos;
+      kv_fork.n_tokens = n;
+      kv_fork.kv_dim = c.AttentionKvDim();
+      kv_fork.idx_dim = c.indexer_head_dim;
+      kv_fork.idx_cap = session.index_capacity_;
+      const std::uint32_t first_bk = session.blocks_;
+      const std::uint32_t end_bk =
+          sparse && c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio
+                                         : first_bk;
+      kv_fork.first_block = first_bk;
+      kv_fork.n_blocks = end_bk > first_bk ? (end_bk - first_bk) : 0u;
+      LaunchLoopPromptSplitKvFork(kv_fork, stream_);
+
+      const std::size_t state_bytes =
+          static_cast<std::size_t>(GdnRollbackRowFloats(
+              0, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim)) *
+          sizeof(float);
+      const std::size_t conv_bytes =
+          static_cast<std::size_t>(c.ssm_conv_kernel - 1) *
+          c.SsmConvChannels() * sizeof(float);
+      for (std::uint32_t m = 0; m < 12; ++m) {
+        const std::uint32_t sil = 12u + (m / 3u) * 4u + (m % 3u);
+        LaunchLoopCopyBytes(session.linear_[sil + 16u].state,
+                            session.linear_[sil].state, state_bytes, stream_);
+        LaunchLoopCopyBytes(session.linear_[sil + 32u].state,
+                            session.linear_[sil].state, state_bytes, stream_);
+        LaunchLoopCopyBytes(session.linear_[sil + 16u].conv_state,
+                            session.linear_[sil].conv_state, conv_bytes, stream_);
+        LaunchLoopCopyBytes(session.linear_[sil + 32u].conv_state,
+                            session.linear_[sil].conv_state, conv_bytes, stream_);
+        for (const auto* checkpoint : checkpoints) {
+          LaunchLoopCopyBytes(checkpoint->state->linear_[sil + 16u].state,
+                              checkpoint->state->linear_[sil].state,
+                              state_bytes, stream_);
+          LaunchLoopCopyBytes(checkpoint->state->linear_[sil + 32u].state,
+                              checkpoint->state->linear_[sil].state,
+                              state_bytes, stream_);
+          LaunchLoopCopyBytes(checkpoint->state->linear_[sil + 16u].conv_state,
+                              checkpoint->state->linear_[sil].conv_state,
+                              conv_bytes, stream_);
+          LaunchLoopCopyBytes(checkpoint->state->linear_[sil + 32u].conv_state,
+                              checkpoint->state->linear_[sil].conv_state,
+                              conv_bytes, stream_);
+        }
+      }
+      if (!Check(hipGetLastError(), "prompt split state fork", error_msg))
+        return false;
+      normed = false;
+      il = 59;
+      continue;
+    }
+    const bool rec_el = cur_loop != nullptr && !prefill_phase &&
+                        cur_loop->num_passes == 3 && cur_loop->echolock_mode >= 1;
+    if (cur_loop != nullptr && !ps_active &&
+        !ApplyLoopBeforeLayer(il, s_, n, echolock_skip_pass2_, rec_el, error_msg)) {
+      return false;
+    }
+    if (echolock_skip_pass2_ && il == 44) {
+      EchoLockKvCopyArgs kv_args{};
+      for (int m = 0; m < 4; ++m) {
+        const auto& sa = session.attention_[31 + 4 * m];
+        auto& da = session.attention_[47 + 4 * m];
+        kv_args.src_k[m] = sa.k_cache;
+        kv_args.src_v[m] = sa.v_cache;
+        kv_args.src_ik[m] = sa.index_k;
+        kv_args.src_bk[m] = sa.block_k;
+        kv_args.dst_k[m] = da.k_cache;
+        kv_args.dst_v[m] = da.v_cache;
+        kv_args.dst_ik[m] = da.index_k;
+        kv_args.dst_bk[m] = da.block_k;
+      }
+      kv_args.d_pos = &session.control_->position;
+      kv_args.kv_dim = c.AttentionKvDim();
+      kv_args.idx_dim = c.indexer_head_dim;
+      kv_args.idx_cap = session.index_capacity_;
+      kv_args.compress_ratio = c.compress_ratio;
+      LaunchLoopEchoLockKvForward(kv_args, n, stream_);
+      if (gdn_chain_ != nullptr) {
+        EchoLockGdnCopyArgs gdn_args{};
+        for (std::uint32_t m = 0; m < 12; ++m) {
+          const std::uint32_t sil = 28u + (m / 3u) * 4u + (m % 3u);
+          const std::uint32_t dil = sil + 16u;
+          gdn_args.src_state[m] = session.linear_[sil].state;
+          gdn_args.dst_state[m] = session.linear_[dil].state;
+          gdn_args.src_ring[m] = session.linear_[sil].ring;
+          gdn_args.dst_ring[m] = session.linear_[dil].ring;
+          gdn_args.src_conv[m] = session.linear_[sil].conv_state;
+          gdn_args.dst_conv[m] = session.linear_[dil].conv_state;
+        }
+        gdn_args.d_conv_table =
+            session.rollback_table_ ? (session.rollback_table_ + c.num_layers) : nullptr;
+        gdn_args.d_chain = gdn_chain_;
+        gdn_args.state_floats = static_cast<std::uint32_t>(
+            GdnRollbackRowFloats(0, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim));
+        gdn_args.ring_row_floats = static_cast<std::uint32_t>(
+            GdnRollbackRowFloats(1, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim));
+        gdn_args.conv_floats = static_cast<std::uint32_t>(
+            (c.ssm_conv_kernel - 1) * c.SsmConvChannels());
+        gdn_args.n_rows = n;
+        gdn_args.speculative = speculative ? 1u : 0u;
+        LaunchLoopEchoLockGdnForward(gdn_args, stream_);
+      }
+      normed = false;
+      il = 59;
+      continue;
+    }
     // Both stacked SSM projections consume the same F16 input. Avoid writing
     // unused F32/Q8 copies when the wide mixer can supply that input directly.
-    const bool half_only = WidePrefill(n) && n <= options_.max_batch &&
-                           l.linear && DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    const bool dmtp_mixed_il =
+        dflash2() && options_.dflash2_post_next_hc_mix &&
+        std::find(options_.dflash2_layers.begin(),
+                  options_.dflash2_layers.end(),
+                  il) != options_.dflash2_layers.end();
+    const bool half_only =
+        !dmtp_mixed_il && WidePrefill(n) && n <= options_.max_batch &&
+        l.linear &&
+        ((DenseF16Route(l.ssm_in, n) && l.ssm_in.lora == nullptr) ||
+         (!speculative && CanUseHipBlasLtGdnIn(l, n))) &&
+        (l.ssm_alpha_beta.type == GgmlType::kF16 ||
+         CanUseHipBlasLtSmallF32(l.ssm_alpha_beta, n)) &&
+        l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    if (op_prof) op.MarkStart(stream_);
     mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
+    if (!normed) exit_bf16_res();
     const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject,
                                 n, error_msg, half_only);
     mix_next_ = nullptr;
+    if (op_prof) op.MarkEnd(OpProfStats::kHcAttn, stream_);
     if (!mixed_ok)
       return false;
     // The mixer settled the residual (a decode pass's last combine runs in
     // it): the drafter's features of this layer's input.
     if (dflash2())
-      CaptureDflash(il, s_.res, n, prefill_phase, checkpoints);
+      CaptureDflash(il,
+                    options_.dflash2_post_next_hc_mix ? s_.mixed : s_.res,
+                    n, prefill_phase, checkpoints,
+                    options_.dflash2_post_next_hc_mix);
     // The last target layer's query outputs have no later cache consumer.
     // Preserve all K/V/indexer rows and the final query's original tile.
     const bool last_attention = WidePrefill(n) && !session.mtp_enabled_ &&
@@ -4871,20 +7129,31 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
             checkpoint->state->linear_[il].conv_state;
         capture.tokens[capture.count++] = checkpoint->tokens;
       }
+      if (op_prof) op.MarkStart(stream_);
       if (!LinearAttention(l, session.linear_[il], s_.mixed, s_.block_out, n,
                            speculative, error_msg, false, true, capture)) {
         return false;
       }
-    } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
+      if (op_prof) op.MarkEnd(OpProfStats::kGdn, stream_);
+    } else {
+      if (op_prof) op.MarkStart(stream_);
+      if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
                           &session.control_->position,
                           &session.control_->blocks, start_pos, pool_grid,
                           session.max_context_, sparse, error_msg,
                           last_attention, false, true, pass_rows)) {
-      return false;
+        return false;
+      }
+      if (op_prof) op.MarkEnd(OpProfStats::kQsa, stream_);
     }
 
+    const LoopAdapter* loop_ad = model_->loop_adapter();
+    const bool skip_p2_moe =
+        echolock_skip_pass2_ && speculative && il >= 44 && il < 60;
+    const bool loop_settle =
+        (loop_ad != nullptr && loop_ad->SettlesAfter(il)) || skip_p2_moe;
     const float* next_norm =
-        il + 1 < c.num_layers
+        (il + 1 < c.num_layers && !loop_settle)
             ? (c.IsPleLayer(il + 1) ? nullptr
                                     : layers[il + 1].hc_attn.norm.f32())
             : nullptr;
@@ -4894,34 +7163,54 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     // and each checkpoint's frontier row consume the final layer's residual.
     // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
     const auto needed = std::max(96U, n_logits);
-    const auto skipped = prefill_phase && !session.mtp_enabled_ &&
+    const char* full_dump_env = std::getenv("GUFO_DUMP_DFLASH_FULL");
+    const bool full_dump = full_dump_env != nullptr && *full_dump_env != '\0';
+    const auto skipped = !full_dump && prefill_phase && !session.mtp_enabled_ &&
                                  il + 1 == c.num_layers && n > needed
                              ? (n - needed) / 128 * 128
                              : 0U;
     const auto finish = [&](std::uint32_t rows) {
+      if (skip_p2_moe) {
+        Combine(s_.res, nullptr, rows, nullptr, nullptr);
+        return true;
+      }
       defer_residual_ =
           stages_->MoeDefersEpilogue(StageCtx(&l, rows, error_msg));
       // The wide FFN reads the mix only through its F16 rows (router, routed
       // experts) and tiled Q8 rows (shared expert).
-      const bool no_f32 = prefill_phase && defer_residual_ &&
-                          rows <= options_.max_batch &&
-                          l.router.type == GgmlType::kF16 &&
-                          l.shexp_gate.type == GgmlType::kQ8_0 &&
-                          l.shexp_up.type == GgmlType::kQ8_0;
+      const bool ffn_half_only =
+          prefill_phase && defer_residual_ && rows <= options_.max_batch &&
+          (l.router.type == GgmlType::kF16 ||
+           CanUseHipBlasLtSmallF32(l.router, rows)) &&
+          CanUseHipBlasLtSharedExpert(l, rows);
+      const bool no_f32 =
+          ffn_half_only ||
+          (prefill_phase && defer_residual_ && rows <= options_.max_batch &&
+           l.router.type == GgmlType::kF16 &&
+           l.shexp_gate.type == GgmlType::kQ8_0 &&
+           l.shexp_up.type == GgmlType::kQ8_0 &&
+           l.shexp_gate.lora == nullptr && l.shexp_up.lora == nullptr);
+      if (skipped == 0 && rows == n) enter_bf16_res();
+      if (op_prof) op.MarkStart(stream_);
       Combine(s_.res, l.hc_ffn.norm.f32(), rows, InjectWeights(l.hc_ffn),
               &l.hc_ffn);
+      if (op_prof) op.MarkEnd(OpProfStats::kCombine, stream_);
+      if (op_prof) op.MarkStart(stream_);
       mix_next_ = &l.router;
       const bool mixed_ok = HcMix(l.hc_ffn, s_.res, true, s_.mixed, s_.inject,
-                                  rows, error_msg, false, no_f32);
+                                  rows, error_msg, ffn_half_only, no_f32);
       mix_next_ = nullptr;
+      if (op_prof) op.MarkEnd(OpProfStats::kHcFfn, stream_);
       // A decode pass's MoE epilogue runs in the next layer's fused mixer
       // when the combine below joins it.
       moe_defer_ok_ = !prefill_phase && next_norm != nullptr &&
                       il + 1 < end_layer &&
                       FusedMixer(layers[il + 1].hc_attn, rows);
+      if (op_prof) op.MarkStart(stream_);
       const bool moe_ok =
           mixed_ok && Moe(l, s_.mixed, s_.block_out, rows, error_msg);
       moe_defer_ok_ = false;
+      if (op_prof) op.MarkEnd(OpProfStats::kMoe, stream_);
       if (!moe_ok) {
         moe_vec_pending_ = false;
         return false;
@@ -4931,11 +7220,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         Prefetch(rows, &layers[il + 1].hc_attn.down, kPrefetchMixerBytes);
       // The next layer's mixer follows in this pass (without a PLE step:
       // next_norm is null before a PLE layer).
+      if (op_prof) op.MarkStart(stream_);
       Combine(s_.res, next_norm, rows, next_inject,
               il + 1 < end_layer ? &layers[il + 1].hc_attn : nullptr);
+      if (op_prof) op.MarkEnd(OpProfStats::kCombine, stream_);
       return true;
     };
     if (skipped != 0) {
+      exit_bf16_res();
       // Row windows to finish: one ending at each checkpoint frontier (at
       // least 96 rows from a 128-row tile start) and the requested tail.
       std::vector<std::pair<std::uint32_t, std::uint32_t>> windows;
@@ -4983,8 +7275,32 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         !RunLayerHook(session, error_msg))
       return false;
   }
+  exit_bf16_res();
   if (end_layer < c.num_layers) {
     return true;
+  }
+  if (const char* full_dump_env = std::getenv("GUFO_DUMP_DFLASH_FULL");
+      full_dump_env != nullptr && *full_dump_env != '\0' &&
+      prefill_phase && dflash2()) {
+    PrefillPhase head_dump_phase(false);
+    const DeviceMixer& head = model_->hc_head();
+    for (std::uint32_t r0 = 0; r0 < n; r0 += 8U) {
+      const std::uint32_t cnt = std::min(8U, n - r0);
+      if (!HcMix(head, s_.res + static_cast<std::size_t>(r0) * c.HcDim(),
+                 false, s_.block_out + static_cast<std::size_t>(r0) * c.hidden_size,
+                 nullptr, cnt, error_msg)) {
+        return false;
+      }
+    }
+    (void)hipStreamSynchronize(stream_);
+    std::vector<float> h_mix(static_cast<std::size_t>(n) * c.hidden_size);
+    if (hipMemcpy(h_mix.data(), s_.block_out, h_mix.size() * sizeof(float),
+                  hipMemcpyDeviceToHost) == hipSuccess) {
+      dump_head_hid_.resize(h_mix.size());
+      for (std::size_t idx = 0; idx < h_mix.size(); ++idx) {
+        dump_head_hid_[idx] = static_cast<_Float16>(h_mix[idx]);
+      }
+    }
   }
   for (auto* checkpoint : checkpoints) {
     if (checkpoint->hidden_rows != 0 &&
@@ -5024,16 +7340,57 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
              "hidden keep", error_msg)) {
     return false;
   }
+  // DMTP slot 4 (target layer 39): post_next_hc_mix is model_->hc_head().
+  const bool dmtp_final_reuse_head =
+      dflash2() && options_.dflash2_post_next_hc_mix && !prefill_phase &&
+      n_logits == n && n > 0;
+  if (dflash2() && options_.dflash2_post_next_hc_mix &&
+      !dmtp_final_reuse_head) {
+    const auto f = LastDflashFeatures(prefill_phase);
+    if (f.data != nullptr && f.count > 0) {
+      const DeviceMixer& head = model_->hc_head();
+      for (std::uint32_t i = 0; i < f.count; ++i) {
+        const std::uint32_t first = f.ranges[i].first;
+        const std::uint32_t total = f.ranges[i].rows;
+        const std::uint32_t dst_row = f.ranges[i].row;
+        for (std::uint32_t done = 0; done < total;) {
+          const std::uint32_t cnt =
+              std::min(total - done, options_.max_batch);
+          if (!HcMix(head,
+                     s_.res + static_cast<std::size_t>(first + done) * c.HcDim(),
+                     false, s_.mixed, nullptr, cnt, error_msg)) {
+            return false;
+          }
+          d2::CopyF32ToF16Slot(
+              stream_, s_.mixed, 0, static_cast<int>(cnt),
+              (prefill_phase ? dflash_wide_ : dflash_small_) +
+                  static_cast<std::size_t>(dst_row + done) * d2::kFeat,
+              d2::kFeat, 4);
+          done += cnt;
+        }
+      }
+    }
+  }
   if (n_logits > 0) {
     PrefillPhase head_phase(false);
     // Only the requested tail needs the head's normalization.
     const std::size_t skip = static_cast<std::size_t>(n - n_logits);
     const DeviceMixer& head = model_->hc_head();
+    if (op_prof) op.MarkStart(stream_);
     if (!HcMix(head, s_.res + skip * c.HcDim(), false, s_.mixed, nullptr,
-               n_logits, error_msg) ||
-        !Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+               n_logits, error_msg)) {
       return false;
     }
+    if (op_prof) op.MarkEnd(OpProfStats::kHcHead, stream_);
+    if (dmtp_final_reuse_head) {
+      CaptureDflash(c.num_layers, s_.mixed, n, false, {}, true);
+    }
+    if (op_prof) op.MarkStart(stream_);
+    if (!Dense(model_->output(), s_.mixed, s_.logits, n_logits, error_msg)) {
+      return false;
+    }
+    if (op_prof) op.MarkEnd(OpProfStats::kLmHead, stream_);
+    if (op_prof) op.MarkStart(stream_);
     if (download_logits &&
         !Check(hipMemcpyAsync(logits_host_, s_.logits,
                               static_cast<std::size_t>(n_logits) *
@@ -5041,8 +7398,22 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                               hipMemcpyDeviceToHost, stream_),
                "logits download", error_msg)) {
       return false;
+    } else if (!download_logits && in_graph_verify == InGraphVerify::kGreedy &&
+               ingraph_argmax_dev_ != nullptr && n_logits <= 8) {
+      FastBatchedArgmaxGather(s_.logits, s_.mtp_argmax, ingraph_argmax_dev_,
+                              n_logits, c.vocab_size, stream_);
+    } else if (!download_logits && in_graph_verify == InGraphVerify::kSampled &&
+               ingraph_candidates_dev_ != nullptr &&
+               verification_ids_ != nullptr &&
+               verification_scratch_ids_ != nullptr && n_logits <= 8) {
+      GreedyPenaltyRows empty_pen{};
+      VerificationCandidates(s_.logits, empty_pen, verification_ids_,
+                             verification_scratch_ids_,
+                             ingraph_candidates_dev_, n_logits, c.vocab_size,
+                             stream_);
     }
   }
+  if (op_prof) { op.MarkEnd(OpProfStats::kVerify, stream_); op.Dump(n, n_logits); }
   return true;
 }
 
@@ -5120,6 +7491,110 @@ bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,
   }
   return Check(hipGetLastError(), "state rollback", error_msg) &&
          Check(hipStreamSynchronize(stream_), "state rollback", error_msg);
+}
+
+bool Executor::CommitTreePath(Session& session,
+                              std::span<const std::uint32_t> win_rows,
+                              std::uint32_t total_n,
+                              std::string* error_msg,
+                              bool copy_vlog) const {
+  const Config& c = config();
+  const std::uint32_t keep = static_cast<std::uint32_t>(win_rows.size());
+  session.ClearTreeTopology();
+  if (keep == 0 || keep > total_n || total_n > kVecBatch) {
+    AssignError(error_msg, "invalid UBTree winning path");
+    return false;
+  }
+  const std::uint32_t last_node = win_rows[keep - 1];
+  bool non_prefix = false;
+  for (std::uint32_t r = 0; r < keep; ++r) {
+    if (win_rows[r] != r) non_prefix = true;
+  }
+  if (c.ple_layer >= 0) {
+    const NgramHistory& final_ng = session.tree_ngrams_[last_node];
+    if (keep == total_n) {
+      session.ngram_ = final_ng;
+    } else {
+      session.ngram_snapshots_[keep - 1] = final_ng;
+    }
+  }
+  if (!non_prefix) {
+    return true;
+  }
+  // Non-prefix alternate branch won! Compact QSA + GDN + PLE + DFlash2 + Logits in ONE compute kernel:
+  TreeCompactArgs& tc = *tree_compact_host_;
+  tc = {};
+  for (std::uint32_t r = 0; r < keep; ++r) tc.win_rows[r] = win_rows[r];
+  tc.keep = keep;
+  tc.base_pos = session.spec_base_;
+  tc.kv_dim = c.AttentionKvDim();
+  tc.idx_dim = c.indexer_head_dim;
+  tc.idx_cap = session.index_capacity_;
+  tc.pass_chain_slot =
+      (session.chain_start_ + session.chain_rows_ + kGdnChainSlots - total_n) %
+      kGdnChainSlots;
+  tc.ring_row_floats = static_cast<std::uint32_t>(
+      GdnRollbackRowFloats(1, c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_head_dim));
+  tc.conv_floats = static_cast<std::uint32_t>(
+      (c.ssm_conv_kernel - 1) * c.SsmConvChannels());
+  if (c.ple_layer >= 0) {
+    const std::uint32_t hist = c.PleConvHistory();
+    float* dst_ple = (keep == total_n) ? session.ple_history_
+                                       : session.ple_snapshots_.rows[keep - 1];
+    if (dst_ple != nullptr && s_.tree_ple_hist_before != nullptr &&
+        s_.tree_ple_in != nullptr && hist <= 16u) {
+      tc.ple_dst = dst_ple;
+      tc.ple_hist = hist;
+      tc.hc_dim = c.HcDim();
+      for (std::uint32_t j = 0; j < hist; ++j) {
+        const std::uint32_t idx = keep + j;
+        tc.ple_src[j] =
+            (idx < hist)
+                ? (s_.tree_ple_hist_before + std::size_t{idx} * c.HcDim())
+                : (s_.tree_ple_in + std::size_t{win_rows[idx - hist]} * c.HcDim());
+      }
+    }
+  }
+  if (dflash2() && dflash_small_ != nullptr) {
+    tc.dflash_buf = reinterpret_cast<std::uint16_t*>(dflash_small_);
+    tc.dflash_row_u16 = d2::kFeat;
+  }
+  if (copy_vlog) {
+    tc.vlog_buf = const_cast<float*>(VerificationLogits());
+    tc.vocab_size = c.vocab_size;
+  } else {
+    tc.vlog_buf = nullptr;
+    tc.vocab_size = 0;
+  }
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    if (model_->layers()[il].linear) {
+      auto& ls = session.linear_[il];
+      if (ls.state == nullptr || tc.num_gdn >= 56) continue;
+      const std::uint32_t g = tc.num_gdn++;
+      tc.gdn_ring[g] = ls.ring;
+      tc.gdn_conv_src[g] = (last_node + 1 == total_n)
+                               ? ls.conv_state
+                               : ls.conv_snapshots.rows[last_node];
+      tc.gdn_conv_dst[g] = (keep == total_n)
+                               ? ls.conv_state
+                               : ls.conv_snapshots.rows[keep - 1];
+    } else {
+      auto& as = session.attention_[il];
+      if (as.k_cache == nullptr || tc.num_qsa >= 24) continue;
+      const std::uint32_t qi = tc.num_qsa++;
+      tc.qsa_k[qi] = as.k_cache;
+      tc.qsa_v[qi] = as.v_cache;
+      tc.qsa_ik[qi] = as.index_k;
+    }
+  }
+  std::atomic_thread_fence(std::memory_order_release);
+  LaunchCompactTreeState(tree_compact_dev_,
+                         tc.num_qsa + tc.num_gdn + (copy_vlog ? 17u : 1u),
+                         stream_);
+  if (c.compress_ratio > 0) {
+    session.blocks_ = std::min(session.blocks_, session.spec_base_ / c.compress_ratio);
+  }
+  return Check(hipGetLastError(), "tree state compact", error_msg);
 }
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
@@ -5274,11 +7749,17 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
             ? 0
             : std::min(session.blocks_, session.position_ / c.compress_ratio);
   }
-  if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
-    return false;
-  }
-  if (logits != nullptr) {
-    std::copy_n(logits_host_, c.vocab_size, logits);
+  static const bool async_rollback_enabled = [] {
+    const char* e = std::getenv("GUFO_INGRAPH_VERIFY");
+    return e != nullptr && std::string_view(e) != "0";
+  }();
+  if (logits != nullptr || !async_rollback_enabled) {
+    if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
+      return false;
+    }
+    if (logits != nullptr) {
+      std::copy_n(logits_host_, c.vocab_size, logits);
+    }
   }
   return true;
 }
@@ -5690,6 +8171,7 @@ bool Executor::RestoreSnapshot(Session& session,
   }
   if (!MaterializeGdn(session, error_msg))
     return false;
+  session.ResetTransientDecodeState(EchoLockBurstLock());
   if (payload.size() < sizeof(SnapshotHeader)) {
     AssignError(error_msg, "snapshot payload is truncated");
     return false;
@@ -6003,18 +8485,20 @@ bool Executor::ReadVerificationRows(std::uint32_t row, std::span<float> logits,
     AssignError(error_msg, "invalid verification row");
     return false;
   }
-  return Check(hipMemcpyAsync(logits.data(), VerificationLogits() + row * vocab,
-                              logits.size_bytes(), hipMemcpyDeviceToHost,
-                              stream_),
-               "constrained verification row download", error_msg) &&
-         Check(hipStreamSynchronize(stream_), "constrained verification",
-               error_msg);
+  const bool ok =
+      Check(hipMemcpyAsync(logits.data(), VerificationLogits() + row * vocab,
+                           logits.size_bytes(), hipMemcpyDeviceToHost, stream_),
+            "constrained verification row download", error_msg) &&
+      Check(hipStreamSynchronize(stream_), "constrained verification", error_msg);
+  verify_stream_pending_ = false;
+  return ok;
 }
 
 bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
                                     const sampling::SamplerState& sampler,
                                     std::span<const std::int32_t> drafts,
-                                    std::string* error_msg) const {
+                                    std::string* error_msg,
+                                    const std::uint8_t* tree_parents) const {
   const auto rows = predictions.size();
   if (rows > 7 && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr) {
@@ -6049,14 +8533,33 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
     penalties.reserve(rows * (sampler.penalties().size() + rows));
     // Drafts may violate the target grammar. Only their conditional penalty
     // history is needed here; FinishDecode checks each winner's grammar.
-    auto tentative = sampler.WithoutConstraint();
     GreedyPenaltyRows batch{};
-    for (std::size_t row = 0; row < rows; ++row) {
-      const auto counts = tentative.penalties();
-      penalties.insert(penalties.end(), counts.begin(), counts.end());
-      batch.offsets[row + 1] = static_cast<std::uint32_t>(penalties.size());
-      if (row + 1 < rows)
-        tentative.Accept(static_cast<sampling::TokenId>(drafts[row]));
+    if (tree_parents != nullptr) {
+      for (std::size_t row = 0; row < rows; ++row) {
+        auto br_sampler = sampler.WithoutConstraint();
+        std::uint8_t path[8]{};
+        int plen = 0;
+        std::uint8_t cur = static_cast<std::uint8_t>(row);
+        while (cur > 0 && plen < 8) {
+          path[plen++] = cur;
+          cur = tree_parents[cur];
+        }
+        for (int pi = plen - 1; pi >= 0; --pi) {
+          br_sampler.Accept(static_cast<sampling::TokenId>(drafts[path[pi] - 1]));
+        }
+        const auto counts = br_sampler.penalties();
+        penalties.insert(penalties.end(), counts.begin(), counts.end());
+        batch.offsets[row + 1] = static_cast<std::uint32_t>(penalties.size());
+      }
+    } else {
+      auto tentative = sampler.WithoutConstraint();
+      for (std::size_t row = 0; row < rows; ++row) {
+        const auto counts = tentative.penalties();
+        penalties.insert(penalties.end(), counts.begin(), counts.end());
+        batch.offsets[row + 1] = static_cast<std::uint32_t>(penalties.size());
+        if (row + 1 < rows)
+          tentative.Accept(static_cast<sampling::TokenId>(drafts[row]));
+      }
     }
     if (penalties.size() > verification_penalty_capacity_) {
       const auto capacity =
@@ -6091,13 +8594,21 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
     GatherArgmaxCandidates(VerificationLogits(), s_.mtp_ids, s_.mtp_argmax,
                            static_cast<std::uint32_t>(rows), vocab, stream_);
   }
+  const bool use_pin =
+      mtp_argmax_host_ != nullptr && predictions.size() <= 8;
+  void* dst_host = use_pin ? static_cast<void*>(mtp_argmax_host_)
+                           : static_cast<void*>(predictions.data());
   const bool copied = Check(
-      hipMemcpyAsync(predictions.data(), s_.mtp_argmax,
-                     predictions.size_bytes(), hipMemcpyDeviceToHost, stream_),
+      hipMemcpyAsync(dst_host, s_.mtp_argmax, predictions.size_bytes(),
+                     hipMemcpyDeviceToHost, stream_),
       "greedy MTP predictions download", error_msg);
   // Drain even after a failed download before releasing the upload source.
   const bool completed = Check(hipStreamSynchronize(stream_),
                                "greedy MTP verification", error_msg);
+  verify_stream_pending_ = false;
+  if (copied && completed && use_pin) {
+    std::copy_n(mtp_argmax_host_, predictions.size(), predictions.data());
+  }
   return copied && completed;
 }
 
@@ -6120,7 +8631,7 @@ bool Executor::CanCompactMtpVerification(
 bool Executor::SampledMtpCandidates(
     std::span<std::span<const sampling::LogitCandidate>> output,
     const sampling::SamplerState& sampler, std::span<const std::int32_t> drafts,
-    std::string* error_msg) const {
+    std::string* error_msg, const std::uint8_t* tree_parents) const {
   const auto rows = output.size();
   if (rows > 7 && rows < wide_rows_ && drafts.size() == rows &&
       selected_logits_ != nullptr &&
@@ -6208,6 +8719,23 @@ bool Executor::SampledMtpCandidates(
                 hipMemcpyHostToDevice, stream_),
             "verification constraint bitmask", error_msg))
       return false;
+  } else if (tree_parents != nullptr) {
+    for (std::size_t row = 0; row < rows; ++row) {
+      auto br_sampler = sampler.WithoutConstraint();
+      std::uint8_t path[8]{};
+      int plen = 0;
+      std::uint8_t cur = static_cast<std::uint8_t>(row);
+      while (cur > 0 && plen < 8) {
+        path[plen++] = cur;
+        cur = tree_parents[cur];
+      }
+      for (int pi = plen - 1; pi >= 0; --pi) {
+        br_sampler.Accept(static_cast<sampling::TokenId>(drafts[path[pi] - 1]));
+      }
+      const auto counts = br_sampler.penalties();
+      penalties.insert(penalties.end(), counts.begin(), counts.end());
+      batch.offsets[row + 1] = penalties.size();
+    }
   } else {
     auto tentative = sampler.WithoutConstraint();
     for (std::size_t row = 0; row < rows; ++row) {
@@ -6219,12 +8747,19 @@ bool Executor::SampledMtpCandidates(
     }
   }
   batch.penalties = verification_penalties_;
-  if (!penalties.empty() &&
-      !Check(hipMemcpyAsync(verification_penalties_, penalties.data(),
-                            penalties.size() * sizeof(penalties[0]),
-                            hipMemcpyHostToDevice, stream_),
-             "compact verification penalties", error_msg))
-    return false;
+  if (!penalties.empty()) {
+    const void* pen_src = penalties.data();
+    if (verify_penalties_host_ != nullptr &&
+        penalties.size() <= verify_penalties_host_cap_) {
+      std::copy_n(penalties.data(), penalties.size(), verify_penalties_host_);
+      pen_src = verify_penalties_host_;
+    }
+    if (!Check(hipMemcpyAsync(verification_penalties_, pen_src,
+                              penalties.size() * sizeof(penalties[0]),
+                              hipMemcpyHostToDevice, stream_),
+               "compact verification penalties", error_msg))
+      return false;
+  }
   VerificationCandidates(VerificationLogits(), batch, verification_ids_,
                          verification_scratch_ids_, verification_candidates_,
                          rows, config().vocab_size, stream_,
@@ -6238,6 +8773,7 @@ bool Executor::SampledMtpCandidates(
       "compact verification candidates", error_msg);
   const bool completed =
       Check(hipStreamSynchronize(stream_), "compact verification", error_msg);
+  verify_stream_pending_ = false;
   if (!copied || !completed)
     return false;
   for (std::size_t row = 0; row < rows; ++row)
@@ -6253,6 +8789,9 @@ bool Executor::MtpForward(Session& session,
                           std::int32_t hidden_row, MtpOutput output,
                           std::string* error_msg,
                           const float* hidden_source) const {
+  if (!DrainPendingVerify(error_msg)) {
+    return false;
+  }
   DropReadyQ8();
   const auto n = static_cast<std::uint32_t>(tokens.size());
   if (session.owner_ != this ||
@@ -6406,13 +8945,21 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
               stream_);
   if (trace && !copy_trace(s_.mtp_h + final_row, trace->normalized_hidden))
     return false;
-  // These projections determine persistent draft KV. Use the same row-wise
-  // activation quantization and reduction for prompt chunks and decode;
-  // changing between F16 GEMM and Q8 GEMV changes sampled replay after reuse.
-  if (!DenseBatch(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, n,
-                  error_msg) ||
-      !DenseBatch(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res, n * c.hc_count,
-                  error_msg)) {
+  const bool wide_mtp_kv =
+      prefill_phase && kv_only && !l.attn_qkv.empty() && MatrixRows(n);
+  if (wide_mtp_kv) {
+    q8t_src_ = nullptr;
+    half_src_ = nullptr;
+    if (!Dense(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, n,
+               error_msg) ||
+        !Dense(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res, n * c.hc_count,
+               error_msg)) {
+      return false;
+    }
+  } else if (!DenseBatch(l.nextn_fc_embedding, s_.mtp_embd, s_.mtp_eproj, n,
+                         error_msg) ||
+             !DenseBatch(l.nextn_fc_hidden, s_.mtp_h, s_.mtp_res,
+                         n * c.hc_count, error_msg)) {
     return false;
   }
   MtpAddEmbedding(s_.mtp_eproj, s_.mtp_res, n, c.hidden_size, c.hc_count,
@@ -6442,8 +8989,14 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
           ? n - 2
           : (last_only && n >= 224 ? (n - 96) / 128 * 128 : 0U);
   const bool cache_only = kv_only && !l.attn_qkv.empty();
-  if (!HcMixBatch(l.hc_attn, s_.mtp_res, false, s_.mixed,
-                  cache_only ? nullptr : s_.inject, n, error_msg)) {
+  if (wide_mtp_kv) {
+    q8t_src_ = nullptr;
+    half_src_ = nullptr;
+    if (!HcMix(l.hc_attn, s_.mtp_res, false, s_.mixed, nullptr, n, error_msg)) {
+      return false;
+    }
+  } else if (!HcMixBatch(l.hc_attn, s_.mtp_res, false, s_.mixed,
+                         cache_only ? nullptr : s_.inject, n, error_msg)) {
     return false;
   }
   if (cache_only) {
@@ -6455,7 +9008,9 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     kv.data = static_cast<std::uint8_t*>(kv.data) +
               std::size_t{2} * c.AttentionQDim() * layout.RowBytes();
     kv.rows = 2 * c.AttentionKvDim();
-    if (!DenseBatch(kv, s_.mixed, s_.qg, n, error_msg) ||
+    const bool kv_ok = wide_mtp_kv ? Dense(kv, s_.mixed, s_.qg, n, error_msg)
+                                   : DenseBatch(kv, s_.mixed, s_.qg, n, error_msg);
+    if (!kv_ok ||
         !PrepareAttention(s_.qg, kv.rows, nullptr, l.attn_k_norm.f32(), nullptr,
                           nullptr, attn.k_cache, attn.v_cache, n, 0,
                           c.num_kv_heads, c.head_dim, c.rotary_dim,
@@ -6466,7 +9021,10 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     }
     const auto capacity =
         IndexerCapacity(c, options_.max_batch, session.max_context_);
-    if (!DenseBatch(l.indexer_k, s_.mixed, s_.ik, n, error_msg))
+    const bool ik_ok =
+        wide_mtp_kv ? Dense(l.indexer_k, s_.mixed, s_.ik, n, error_msg)
+                    : DenseBatch(l.indexer_k, s_.mixed, s_.ik, n, error_msg);
+    if (!ik_ok)
       return false;
     StoreRows(s_.ik, attn.index_k, n, c.indexer_head_dim,
               &session.control_->mtp_position, capacity, stream_);
@@ -6561,9 +9119,20 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
              "MTP hidden carry", error_msg)) {
     return false;
   }
-  return (!token && !candidates) ||
-         MtpHead(l.nextn_head, last, token, candidates,
-                 draft_subset ? &session : nullptr, error_msg);
+  if (!token && !candidates)
+    return true;
+  if (!MtpHead(l.nextn_head, last, token, candidates,
+               draft_subset ? &session : nullptr, error_msg))
+    return false;
+  if (session.mtp_.t1_hidden != nullptr &&
+      !Check(hipMemcpyAsync(session.mtp_.t1_hidden, s_.mixed,
+                            static_cast<std::size_t>(c.hidden_size) *
+                                sizeof(float),
+                            hipMemcpyDeviceToDevice, stream_),
+             "MTP t1 hidden", error_msg)) {
+    return false;
+  }
+  return true;
 }
 
 }  // namespace gufo::models::qwen4_35b_a3b::rocm

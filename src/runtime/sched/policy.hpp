@@ -32,6 +32,9 @@ struct PolicyOptions {
   /// The runner can stop a prompt between passes and resume it. Without it,
   /// every prompt runs whole, in one unsplit pass.
   bool incremental_prefill{false};
+  /// Can retain checkpoints without interrupting a pass. Otherwise a peer
+  /// must still get a bounded prefill while the capture is in flight.
+  bool in_pass_checkpoint{false};
   /// Tests shrink it to keep prompts small.
   std::size_t unit_tokens{kPrefillUnitTokens};
 };

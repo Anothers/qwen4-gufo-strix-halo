@@ -325,10 +325,12 @@ static __device__ __forceinline__ int warp_reduce_any(int x) {
 
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float warp_reduce_max(float x) {
-#pragma unroll
-    for (int offset = width/2; offset > 0; offset >>= 1) {
-        x = fmaxf(x, __shfl_xor(x, offset, width));
-    }
+    static_assert(width <= 32, "xor_lane covers offsets up to 16");
+    if constexpr (width >= 32) x = fmaxf(x, xor_lane<16>(x));
+    if constexpr (width >= 16) x = fmaxf(x, xor_lane<8>(x));
+    if constexpr (width >= 8)  x = fmaxf(x, xor_lane<4>(x));
+    if constexpr (width >= 4)  x = fmaxf(x, xor_lane<2>(x));
+    if constexpr (width >= 2)  x = fmaxf(x, xor_lane<1>(x));
     return x;
 }
 

@@ -275,6 +275,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   put(model_->executor_->max_speculative());
   put(model_->PrefillCapacity());
   put(model_->DecodeConcurrency());
+  put(model_->config().num_layers);
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
   if (int device = 0; hipGetDevice(&device) == hipSuccess)
@@ -520,6 +521,8 @@ std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
   state.GuardAll();
   Check(hipStreamSynchronize(model_->executor_->stream()));
   state.session->session_->PreserveSnapshots(0, 0);
+  state.session->session_->ResetTransientDecodeState(
+      model_->executor_->EchoLockBurstLock());
   // Pages the checkpoint's rows already live in are mapped into the session
   // as they are; pages others share that the restore rewrites are released.
   // Every K/V region goes through this, sources or not: a load must never
@@ -589,6 +592,7 @@ std::vector<cache::RestoredRows> ContinuationAdapter::BeginSharedRestore(
   state.session->valid_ = false;
   // The restore rewrites the tokens in place, not through RestoreSnapshot.
   state.session->lookup_.Clear();
+  state.session->cached_frontier_.Clear();
   state.session->tokens_.resize(target);
   state.session->ForgetDraftVocab();
   state.session->logits_.resize(model_->VocabSize());
@@ -637,6 +641,8 @@ ContinuationAdapter::Region ContinuationAdapter::PrivateRegion(
   const auto bytes = component.descriptor.state_bytes;
   switch (component.part) {
     case ContinuationPart::kLogits:
+      if (!loading && !state.checkpoint)
+        session.EnsureHostLogits();
       add(state.checkpoint ? const_cast<float*>(state.checkpoint->logits.data())
                            : session.logits_.data(),
           bytes, true);
@@ -1094,6 +1100,7 @@ bool ContinuationAdapter::Validate(
   native.ngram_ = metadata.ngram;
   native.spec_base_ = metadata.target;
   native.spec_tokens_ = 0;
+  native.ResetTransientDecodeState(model_->executor_->EchoLockBurstLock());
   native.snapshot_lineage_.reset();
   // Cached keys hold the native rotation whatever factor wrote them, so one
   // history can serve sessions at any factor. The next Feed or decode moves
@@ -1112,6 +1119,7 @@ bool ContinuationAdapter::Validate(
   }
   session.draft_length_ = policy;
   session.lookup_.Restore(metadata.lookup);
+  session.cached_frontier_.Clear();
   session.draft_token_ = 0;
   session.stats_ = {};
   session.valid_ = true;

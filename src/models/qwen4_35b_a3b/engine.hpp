@@ -56,6 +56,16 @@ struct ModelOptions {
   /// Optional DFlash2 draft model (incoai's Q4_K_M GGUF, dflash2.hpp); the
   /// alternative to `mtp_model_path`.
   std::string dflash_model_path;
+  std::string lora_path;
+  float lora_scale = 1.0f;
+  std::string loop_adapter_path;
+  std::uint32_t loop_depth = 0;
+  float loop_cd_omega = 0.0f;
+  float loop_cd_outlier_thresh = 8.0f;
+  int echolock_mode = 0;
+  float echolock_tau_sr = 0.130f;
+  float echolock_tau_cos = 0.986f;
+  int echolock_burst_lock = 1;
   /// Maximum proposals per cycle; acceptance history selects the length.
   std::uint32_t max_draft_tokens = kMaxMtpDraftTokens;
   std::string vision_model_path;
@@ -130,6 +140,9 @@ public:
   }
   [[nodiscard]] bool HasMtp() const noexcept;
   [[nodiscard]] bool HasDflash2() const noexcept { return dflash_ != nullptr; }
+  [[nodiscard]] bool HasDmtp() const noexcept {
+    return dflash_ != nullptr && dflash_->IsDmtp() && HasMtp();
+  }
   /// Trunk tensors the official GGUF keeps in F32 but this artifact stores
   /// as Q8_0 (see `ExpandedQ8_0Tensors`). The official MTP sidecar ships its
   /// inject as Q8_0, so the draft block is not counted.
@@ -143,6 +156,8 @@ public:
   [[nodiscard]] std::string ArtifactIdentity() const;
   /// WeightSource::DraftIdentity: the bound MTP block's cache identity.
   [[nodiscard]] std::string DraftIdentity() const;
+  [[nodiscard]] std::string LoopAdapterIdentityTag() const;
+  [[nodiscard]] double DflashTargetScale(bool echolock_halted = false) const noexcept;
   [[nodiscard]] const Config& config() const noexcept;
   [[nodiscard]] const tokenization::QwenTokenizer& tokenizer() const noexcept {
     return *tokenizer_;
@@ -285,7 +300,9 @@ public:
       std::span<const AdvanceRequest> requests,
       std::string* error_msg = nullptr);
   [[nodiscard]] std::span<const float> Logits() const noexcept {
-    return valid_ ? std::span<const float>(logits_) : std::span<const float>{};
+    if (!valid_) return {};
+    EnsureHostLogits();
+    return std::span<const float>(logits_);
   }
   [[nodiscard]] std::uint32_t Position() const noexcept;
   [[nodiscard]] std::uint32_t ContextSize() const noexcept;
@@ -422,7 +439,27 @@ private:
   std::shared_ptr<Model> model_;
   std::unique_ptr<rocm::Session> session_;
   std::vector<std::int32_t> tokens_;
-  std::vector<float> logits_;
+  mutable std::vector<float> logits_;
+  struct CachedFrontier {
+    bool valid{false};
+    bool is_greedy{false};
+    static constexpr std::size_t kMaxCandidates = 64;
+    float greedy_value{0.0F};
+    std::int32_t greedy_index{-1};
+    std::array<sampling::LogitCandidate, kMaxCandidates> candidates{};
+    std::uint32_t candidate_count{0};
+    std::uint32_t gpu_row{0};
+    std::uint64_t logits_gen{0};
+    bool logits_deferred{false};
+    void Clear() noexcept {
+      valid = false;
+      is_greedy = false;
+      candidate_count = 0;
+      logits_deferred = false;
+    }
+  };
+  mutable CachedFrontier cached_frontier_{};
+  void EnsureHostLogits() const noexcept;
   std::int32_t draft_token_{0};
   float draft_confidence_{1.0F};  ///< the head's probability of draft_token_
   std::vector<float> verify_logits_;
@@ -460,10 +497,18 @@ private:
   /// DFlash2 sessions (speculative mode with a DFlash2 drafter): the
   /// drafter's context rings and acceptance calibrations.
   Dflash2::State d2_{};
+  mutable std::vector<_Float16> dump_d2_feats_;
   Dflash2Calibration d2_cal_{false};
   Dflash2Calibration d2_cal_sampled_{true};
+  // Dedicated online acceptance calibration for UBTree residual sibling branches (b>=1)
+  Dflash2Calibration d2_cal_sib_{std::array<double, Dflash2Calibration::kBins>{
+      0.16, 0.19, 0.23, 0.27, 0.31, 0.35, 0.39,
+      0.43, 0.47, 0.51, 0.55, 0.59, 0.63, 0.68}};
   [[nodiscard]] bool D2Enabled() const noexcept {
     return d2_.memory != nullptr;
+  }
+  [[nodiscard]] bool DmtpEnabled() const noexcept {
+    return D2Enabled() && MtpEnabled() && model_->HasDmtp();
   }
   /// Writes the drafter context of the last pass's rows [offset, offset +
   /// keep) (a prompt pass: `prompt`), committed at positions from `pos0`.

@@ -206,7 +206,9 @@ std::shared_ptr<models::qwen4_35b_a3b::Model> LoadQwen4Model(
                : "",
        .dflash_model_path =
            opt.speculative_backend == "dflash2" ? opt.dflash_model_path : "",
-       .max_draft_tokens = opt.draft_tokens,
+       .max_draft_tokens = opt.draft_tokens == 0
+                               ? models::qwen4_35b_a3b::kMaxMtpDraftTokens
+                               : opt.draft_tokens,
        .vision_model_path = opt.vision_model_path},
       &error);
   PrintModelLoadTime(load_start, model != nullptr);
@@ -350,7 +352,9 @@ int RunQwen4BenchmarkImpl(
           .max_context = static_cast<std::uint32_t>(required_context),
           .mtp_model_path = mtp_path,
           .dflash_model_path = dflash ? options.dflash_model_path : "",
-          .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
+          .max_draft_tokens = options.draft_tokens == 0
+                                  ? qfn::kMaxMtpDraftTokens
+                                  : options.draft_tokens,
           .rope_scaling = rope_scaling,
       },
       &error);
