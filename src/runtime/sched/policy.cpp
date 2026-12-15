@@ -122,10 +122,23 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
     const auto* v = std::getenv("GUFO_WIDE_PREFILL");
     return v && std::string_view(v) == "1";
   }();
+  static const std::size_t wide_chunk = []() -> std::size_t {
+    const auto* v = std::getenv("GUFO_WIDE_PREFILL_CHUNK");
+    if (v && v[0] != 0) {
+      const long n = std::strtol(v, nullptr, 10);
+      if (n >= 4096) return static_cast<std::size_t>(n & ~3L);
+    }
+    return 0;
+  }();
   if (wide_lone && !peer_waiting) {
+    std::optional<std::size_t> cap = std::nullopt;
+    if (wide_chunk > 0 &&
+        queues.prefilling[next].remaining_tokens > wide_chunk + 128) {
+      cap = wide_chunk;
+    }
     return PrefillWork{.request = next,
                        .peer_waiting = false,
-                       .max_tokens = std::nullopt};
+                       .max_tokens = cap};
   }
   static const bool stable = [] {
     const auto* v = std::getenv("GUFO_STABLE_PREFILL");
