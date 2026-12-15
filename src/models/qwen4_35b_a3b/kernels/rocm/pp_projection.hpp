@@ -350,9 +350,10 @@ __half* Workspace::PrepareMix(const void* weights, const __half* x, int n) {
 }
 bool PanelOutput(const Workspace& ws, const void* tensor, int n,
                  int algorithm) {
+  const int check_n = n >= 4096 ? 4096 : n;
   const int eff_id =
-      detail::IsLegacyBlasLt100401() ? algorithm : detail::CanonicalId(2048, n, 4096);
-  if (!ws.index || !tensor || n != 4096 || eff_id != 2485)
+      detail::IsLegacyBlasLt100401() ? algorithm : detail::CanonicalId(2048, check_n, 4096);
+  if (!ws.index || !tensor || n < 4096 || eff_id != 2485)
     return false;
   const auto it = ws.index->find(tensor);
   return it != ws.index->end() && it->second.role == Role::Output;
@@ -374,6 +375,46 @@ Outcome Project(Workspace& ws, const __half*& w, const __half* x, __half* out,
   const auto& desc = it->second;
   if (m != desc.m || k != desc.k)
     return Outcome::Error;
+  if (n > 4096) {
+    for (int off = 0; off < n; off += 4096) {
+      const int ch = (n - off) > 4096 ? 4096 : (n - off);
+      __half* out_sub = out + static_cast<std::size_t>(off) * m;
+      if (panel_input) {
+        const __half* x_sub = x + static_cast<std::size_t>(off) * 4096ULL;
+        const int sub_shape =
+            ch >= 512 ? Shape(m, k, detail::CanonicalId(m, ch, k)) : 65;
+        Launch(w, x_sub, out_sub, m, ch, sub_shape, stream);
+      } else {
+        const __half* x_sub = x + static_cast<std::size_t>(off) * k;
+        if (ch == 4096) {
+          if (k == 2048)
+            PackInput<2048, true><<<2048, 256, 0, stream>>>(x_sub, ws.temp, ch);
+          else
+            PackInput<4096, true><<<4096, 256, 0, stream>>>(x_sub, ws.temp, ch);
+          if (hipGetLastError() != hipSuccess)
+            return Outcome::Error;
+          Launch(w, ws.temp, out_sub, m, 4096,
+                 Shape(m, k, detail::CanonicalId(m, 4096, k)), stream);
+        } else {
+          if (k == 2048)
+            PackInput<2048, false>
+                <<<(ch + 7) / 8 * 4, 256, 0, stream>>>(x_sub, ws.temp, ch);
+          else
+            PackInput<4096, false>
+                <<<(ch + 7) / 8 * 8, 256, 0, stream>>>(x_sub, ws.temp, ch);
+          if (hipGetLastError() != hipSuccess)
+            return Outcome::Error;
+          const int sub_shape =
+              ch >= 512 ? Shape(m, k, detail::CanonicalId(m, ch, k))
+                        : (k == 4096 ? 65 : 128);
+          Launch(w, ws.temp, out_sub, m, ch, sub_shape, stream);
+        }
+      }
+      if (hipGetLastError() != hipSuccess)
+        return Outcome::Error;
+    }
+    return Outcome::Complete;
+  }
   if (!Certified(m, n, k, id)) {
     // A different ROCm plan, a nonstandard pass size or a future extension
     // must see the original bit representation and row order.
@@ -410,6 +451,44 @@ Outcome Project(Workspace& ws, const __half*& w, const __half* x, __half* out,
     ws.next = w + std::size_t(m) * k;
     ws.source = x;
     ws.rows = n;
+  }
+  return Outcome::Complete;
+}
+
+Outcome ProjectWidePair(Workspace& ws, const __half* w1, const __half* w2,
+                        const __half* x, __half* out1, __half* out2, int m1,
+                        int m2, int n, int k, hipStream_t stream) {
+  ws.Reset();
+  if (!ws.index || k != 2048 || n <= 4096)
+    return Outcome::Library;
+  const auto it1 = ws.index->find(w1);
+  const auto it2 = ws.index->find(w2);
+  if (it1 == ws.index->end() || it2 == ws.index->end())
+    return Outcome::Library;
+  if (it1->second.m != m1 || it1->second.k != k || it2->second.m != m2 ||
+      it2->second.k != k)
+    return Outcome::Error;
+  for (int off = 0; off < n; off += 4096) {
+    const int ch = (n - off) > 4096 ? 4096 : (n - off);
+    const __half* x_sub = x + static_cast<std::size_t>(off) * k;
+    __half* o1 = out1 + static_cast<std::size_t>(off) * m1;
+    __half* o2 = out2 + static_cast<std::size_t>(off) * m2;
+    if (ch == 4096) {
+      PackInput<2048, true><<<2048, 256, 0, stream>>>(x_sub, ws.temp, ch);
+    } else {
+      PackInput<2048, false>
+          <<<(ch + 7) / 8 * 4, 256, 0, stream>>>(x_sub, ws.temp, ch);
+    }
+    if (hipGetLastError() != hipSuccess)
+      return Outcome::Error;
+    const int s1 = ch >= 512 ? Shape(m1, k, detail::CanonicalId(m1, ch, k)) : 128;
+    const int s2 = ch >= 512 ? Shape(m2, k, detail::CanonicalId(m2, ch, k)) : 128;
+    Launch(w1, ws.temp, o1, m1, ch, s1, stream);
+    if (hipGetLastError() != hipSuccess)
+      return Outcome::Error;
+    Launch(w2, ws.temp, o2, m2, ch, s2, stream);
+    if (hipGetLastError() != hipSuccess)
+      return Outcome::Error;
   }
   return Outcome::Complete;
 }

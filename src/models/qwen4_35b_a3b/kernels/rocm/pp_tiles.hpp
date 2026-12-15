@@ -36,5 +36,8 @@ enum class Outcome { Library, Complete, Error };
 Outcome Project(Workspace&, const __half*& w, const __half* x, __half* out,
                 int m, int n, int k, int algorithm, hipStream_t stream,
                 bool panel_input);
+Outcome ProjectWidePair(Workspace& ws, const __half* w1, const __half* w2,
+                        const __half* x, __half* out1, __half* out2, int m1,
+                        int m2, int n, int k, hipStream_t stream);
 bool PanelOutput(const Workspace& ws, const void* tensor, int n, int algorithm);
 }  // namespace gufo::models::qwen4_35b_a3b::rocm::pp

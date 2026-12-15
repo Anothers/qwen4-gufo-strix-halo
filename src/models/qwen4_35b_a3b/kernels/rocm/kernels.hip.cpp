@@ -779,7 +779,7 @@ __global__ void HcCombineKernel(float* res, const float* block_out,
 __device__ __forceinline__ void HcInjectPart(
     const float4 (&xh)[4], const float* inject_w, float* inject,
     float (*shared)[8], std::uint32_t t, std::uint32_t part,
-    std::uint32_t parts, std::uint32_t hidden) {
+    std::uint32_t parts, std::uint32_t hidden, bool write_out = true) {
   constexpr std::uint32_t kStreams = 4;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
   const std::uint32_t i = (part * kThreads + threadIdx.x) * 4;
@@ -819,7 +819,7 @@ __device__ __forceinline__ void HcInjectPart(
       shared[o][wave] = dots[o];
   }
   __syncthreads();
-  if (threadIdx.x < kStreams) {
+  if (write_out && threadIdx.x < kStreams) {
     float total = 0.0F;
     for (std::uint32_t q = 0; q < kThreads / 32; ++q) {
       total = __fadd_rn(total, shared[threadIdx.x][q]);
@@ -1333,7 +1333,8 @@ __global__ void HcCombineMoeF16Kernel(
   }
 }
 template<bool kNormalize, bool kPrior = false, bool kInject = false,
-         bool kBf16Res = false, bool kNtRes = false>
+         bool kBf16Res = false, bool kNtRes = false,
+         bool kCheckBounds = false>
 __global__ void HcCombinePairRowsKernel(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -1341,7 +1342,8 @@ __global__ void HcCombinePairRowsKernel(
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
     float eps, const float* prior_out, const float* prior_w,
     const float* inject_w, float* inject_out, const std::int32_t* slot_to_pos,
-    HcRow shared_half, HcRow prior_half = HcRow::F32) {
+    HcRow shared_half, HcRow prior_half = HcRow::F32,
+    std::uint32_t n_tokens = 0) {
   constexpr std::uint32_t kStreams = 4;
   // HcCombinePairRowsKernel is dispatched exclusively for hidden == 2048
   // (2048 / 4 / 256 == 2 chunks). Keeping kMaxChunks=2 eliminates 48B scratch
@@ -1349,7 +1351,9 @@ __global__ void HcCombinePairRowsKernel(
   constexpr std::uint32_t kMaxChunks = 2;
   __shared__ float bank[2][kStreams][kThreads / 32];
   auto& shared = bank[threadIdx.y];
-  const std::uint32_t t = blockIdx.x * 2 + threadIdx.y;
+  const std::uint32_t t_raw = blockIdx.x * 2 + threadIdx.y;
+  const bool active = !kCheckBounds || (t_raw < n_tokens);
+  const std::uint32_t t = active ? t_raw : (n_tokens - 1);
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
   float w[kStreams];
 #pragma unroll
@@ -1476,14 +1480,16 @@ __global__ void HcCombinePairRowsKernel(
         }
         v[s][c] = float4{r.x + b.x * w[s], r.y + b.y * w[s], r.z + b.z * w[s],
                          r.w + b.w * w[s]};
-        if constexpr (kBf16Res) {
-          if constexpr (kNtRes) {
-            StoreBf16_4_NT(dst_bf16 + e, v[s][c]);
+        if (active) {
+          if constexpr (kBf16Res) {
+            if constexpr (kNtRes) {
+              StoreBf16_4_NT(dst_bf16 + e, v[s][c]);
+            } else {
+              StoreBf16_4(dst_bf16 + e, v[s][c]);
+            }
           } else {
-            StoreBf16_4(dst_bf16 + e, v[s][c]);
+            *reinterpret_cast<float4*>(dst + e) = v[s][c];
           }
-        } else {
-          *reinterpret_cast<float4*>(dst + e) = v[s][c];
         }
         {
           // One square-accumulation order for every instantiation. The
@@ -1560,8 +1566,10 @@ __global__ void HcCombinePairRowsKernel(
         __half* out = xn + (static_cast<std::size_t>(t) * hc_dim) + e;
         const __half2 lo = __floats2half2_rn(n.x, n.y);
         const __half2 hi = __floats2half2_rn(n.z, n.w);
-        *reinterpret_cast<__half2*>(out) = lo;
-        *reinterpret_cast<__half2*>(out + 2) = hi;
+        if (active) {
+          *reinterpret_cast<__half2*>(out) = lo;
+          *reinterpret_cast<__half2*>(out + 2) = hi;
+        }
         if constexpr (kInject) {
           xh[s][c] = float4{__low2float(lo), __high2float(lo), __low2float(hi),
                             __high2float(hi)};
@@ -1577,7 +1585,7 @@ __global__ void HcCombinePairRowsKernel(
       for (int off = 4; off > 0; off >>= 1) {
         max_abs = fmaxf(max_abs, XorLane(max_abs, off));
       }
-      if (i < hidden) {
+      if (active && i < hidden) {
         const float d = max_abs / 127.0F;
         const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
         const auto q0 = static_cast<std::uint32_t>(static_cast<std::uint8_t>(
@@ -1609,7 +1617,8 @@ __global__ void HcCombinePairRowsKernel(
       if (c >= parts)
         break;
       const float4 part[kStreams] = {xh[0][c], xh[1][c], xh[2][c], xh[3][c]};
-      HcInjectPart(part, inject_w, inject_out, shared, t, c, parts, hidden);
+      HcInjectPart(part, inject_w, inject_out, shared, t, c, parts, hidden,
+                   active);
     }
   }
 }
@@ -2656,9 +2665,16 @@ __device__ __forceinline__ void GdnEpilogueBlocked(
             out_half_stride != 0
                 ? (row / v_heads) * out_half_stride + (row % v_heads) * d
                 : row * d;
+        const std::size_t tok_b = row / 32;
+        const std::size_t slice_b = tok_b >> 12;
+        const std::size_t tloc_b = tok_b & 4095U;
         const auto at =
             blocked
-                ? ((((row % 32) * 2 + i / 64) * 4096 + row / 32) * 64 + i % 64)
+                ? (slice_b * (4096ULL * 4096ULL) +
+                   (((static_cast<std::size_t>(row % 32) * 2 + i / 64) * 4096 +
+                     tloc_b) *
+                        64 +
+                    i % 64))
                 : offset + i;
         out_half[at] = __float2half_rn(value);
       } else {
@@ -5433,7 +5449,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const std::uint32_t* __restrict__ mask, std::uint32_t mask_words,
     float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
     std::uint32_t first_query_group = 0,
-    __half* __restrict__ out_half = nullptr, bool blocked = false) {
+    __half* __restrict__ out_half = nullptr, bool blocked = false,
+    std::uint32_t blocked_row_base = 0) {
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
@@ -6182,9 +6199,13 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
           value *= SigmoidF(gate[offset]);
         }
         if (out_half != nullptr) {
+          const std::size_t tok_a = blocked_row_base + (offset / 4096);
+          const std::size_t slice_a = tok_a >> 12;
+          const std::size_t tloc_a = tok_a & 4095U;
           const auto at =
-              blocked ? (((offset % 4096) / 64 * 4096 + (offset / 4096)) * 64 +
-                         offset % 64)
+              blocked ? (slice_a * (4096ULL * 4096ULL) +
+                         (((offset % 4096) / 64 * 4096 + tloc_a) * 64 +
+                          offset % 64))
                       : offset;
           out_half[at] = __float2half_rn(value);
         } else {
@@ -6203,7 +6224,8 @@ __launch_bounds__(256, 2) __global__ void CompactAttentionKernel(
     const std::uint32_t* __restrict__ mask, std::uint32_t mask_words,
     float* __restrict__ out, std::uint32_t start_pos, std::uint32_t n_tokens,
     std::uint32_t first_query_group = 0,
-    __half* __restrict__ out_half = nullptr, bool blocked = false) {
+    __half* __restrict__ out_half = nullptr, bool blocked = false,
+    std::uint32_t blocked_row_base = 0) {
   // The launcher accepts only four-token selection blocks. Keep that
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
@@ -6960,9 +6982,13 @@ __launch_bounds__(256, 2) __global__ void CompactAttentionKernel(
           value *= SigmoidF(gate[offset]);
         }
         if (out_half != nullptr) {
+          const std::size_t tok_a = blocked_row_base + (offset / 4096);
+          const std::size_t slice_a = tok_a >> 12;
+          const std::size_t tloc_a = tok_a & 4095U;
           const auto at =
-              blocked ? (((offset % 4096) / 64 * 4096 + (offset / 4096)) * 64 +
-                         offset % 64)
+              blocked ? (slice_a * (4096ULL * 4096ULL) +
+                         (((offset % 4096) / 64 * 4096 + tloc_a) * 64 +
+                          offset % 64))
                       : offset;
           out_half[at] = __float2half_rn(value);
         } else {
@@ -11004,14 +11030,18 @@ bool HcCombineMoeF16(float* res, const __half* expert_out, const float* weights,
     return false;
   }
   if (bf16_res && inject_w != nullptr && hidden == 2048 && n_tokens >= 256 &&
-      n_tokens <= 4096 && n_tokens % 2 == 0 && pp::Enabled()) {
-    const auto pair = nt_res ? HcCombinePairRowsKernel<true, true, true, true, true>
-                             : HcCombinePairRowsKernel<true, true, true, true, false>;
-    hipLaunchKernelGGL(pair, dim3(n_tokens / 2), dim3(kThreads, 2), 0, stream,
+      pp::Enabled()) {
+    const bool odd = (n_tokens & 1U) != 0U;
+    const auto pair =
+        odd ? (nt_res ? HcCombinePairRowsKernel<true, true, true, true, true, true>
+                      : HcCombinePairRowsKernel<true, true, true, true, false, true>)
+            : (nt_res ? HcCombinePairRowsKernel<true, true, true, true, true, false>
+                      : HcCombinePairRowsKernel<true, true, true, true, false, false>);
+    hipLaunchKernelGGL(pair, dim3((n_tokens + 1) / 2), dim3(kThreads, 2), 0, stream,
                        res, expert_out, weights, shared_out, gate, gate_stride,
                        used, inject, inject_parts, gamma, xn, xn_q8, hidden,
                        eps, prior_out, prior_w, inject_w, inject_out,
-                       slot_to_pos, shared_half, prior_half);
+                       slot_to_pos, shared_half, prior_half, n_tokens);
     return true;
   }
   const auto combine =
@@ -15152,7 +15182,9 @@ bool GatedDeltaNet(
       v_heads == 32 && qkv_stride == 8192 && z_stride == 4096 &&
       out_half_stride == 0 && out_q8 == nullptr &&
       state_snapshots.rows[0] == nullptr && conv_snapshots.rows[0] == nullptr &&
-      n_tokens >= 2048 && n_tokens <= 4096 && (n_tokens & 3u) == 0 &&
+      n_tokens >= 2048 &&
+      ((gdn_wy::GdnWyWmmaEnabled() && gdn_wy::GdnWyV2Enabled()) ||
+       (n_tokens <= 4096 && (n_tokens & 3u) == 0)) &&
       !GdnWmmaEnabled() && pp::Enabled();
   if (join_conv) {
     const bool blocked = panel_output != nullptr;
@@ -15844,7 +15876,8 @@ static void LaunchWmmaCausalAttention(
     const float* q, const float* gate, const __half* k_cache,
     const __half* v_cache, const std::uint32_t* mask, std::uint32_t mask_words,
     float* out, std::uint32_t n_tokens, std::uint32_t start_pos,
-    hipStream_t stream, bool last_only, __half* out_half, bool blocked) {
+    hipStream_t stream, bool last_only, __half* out_half, bool blocked,
+    std::uint32_t blocked_row_base) {
   constexpr std::uint32_t kGqa = kQueryHeads / kWmmaKvHeads;
   if (mask != nullptr) {
     constexpr std::uint32_t kPackedQueries = 4;
@@ -15863,13 +15896,15 @@ static void LaunchWmmaCausalAttention(
                                                      true, kQueryHeads, true>),
                              grid, dim3(kThreads), 0, stream, q, gate, k_cache,
                              v_cache, mask, mask_words, out, start_pos,
-                             n_tokens, first_group, out_half, blocked);
+                             n_tokens, first_group, out_half, blocked,
+                             blocked_row_base);
         } else {
           hipLaunchKernelGGL((CompactAttentionKernel<kPackedQueries, kWmmaKeys,
                                                      true, kQueryHeads, false>),
                              grid, dim3(kThreads), 0, stream, q, gate, k_cache,
                              v_cache, mask, mask_words, out, start_pos,
-                             n_tokens, first_group, out_half, blocked);
+                             n_tokens, first_group, out_half, blocked,
+                             blocked_row_base);
         }
         return;
       }
@@ -15878,7 +15913,7 @@ static void LaunchWmmaCausalAttention(
                                                   true, kQueryHeads>),
                        grid, dim3(kThreads), 0, stream, q, gate, k_cache,
                        v_cache, mask, mask_words, out, start_pos, n_tokens,
-                       first_group, out_half, blocked);
+                       first_group, out_half, blocked, blocked_row_base);
     return;
   }
   const std::uint32_t first_group =
@@ -15890,7 +15925,7 @@ static void LaunchWmmaCausalAttention(
                                                 false, kQueryHeads>),
                      grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache,
                      mask, mask_words, out, start_pos, n_tokens, first_group,
-                     out_half, blocked);
+                     out_half, blocked, blocked_row_base);
 }
 
 bool WmmaCausalAttention(const float* q, const float* gate,
@@ -15900,7 +15935,8 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t start_pos, std::uint32_t heads,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
-                         bool last_only, __half* out_half, bool blocked) {
+                         bool last_only, __half* out_half, bool blocked,
+                         std::uint32_t blocked_row_base) {
   if (WmmaCausalAttentionContextLimit(heads, kv_heads, d, ratio) == 0 ||
       n_tokens == 0) {
     return false;
@@ -15919,11 +15955,11 @@ bool WmmaCausalAttention(const float* q, const float* gate,
   if (heads == 24) {
     LaunchWmmaCausalAttention<24>(q, gate, k_cache, v_cache, mask, mask_words,
                                   out, n_tokens, start_pos, stream, last_only,
-                                  out_half, blocked);
+                                  out_half, blocked, blocked_row_base);
   } else {
     LaunchWmmaCausalAttention<16>(q, gate, k_cache, v_cache, mask, mask_words,
                                   out, n_tokens, start_pos, stream, last_only,
-                                  out_half, blocked);
+                                  out_half, blocked, blocked_row_base);
   }
   return true;
 }

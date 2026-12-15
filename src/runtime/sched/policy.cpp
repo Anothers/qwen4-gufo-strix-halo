@@ -118,6 +118,15 @@ Work Policy::Next(const WorkQueues& queues, const PrefillRate& rate) const {
   std::optional<std::size_t> max_tokens;
   // Preserve GUFO_STABLE_PREFILL fixed pass budget while using shortest-remaining
   // with aging (PR #1861) so numerical prefill shape stays invariant.
+  static const bool wide_lone = [] {
+    const auto* v = std::getenv("GUFO_WIDE_PREFILL");
+    return v && std::string_view(v) == "1";
+  }();
+  if (wide_lone && !peer_waiting) {
+    return PrefillWork{.request = next,
+                       .peer_waiting = false,
+                       .max_tokens = std::nullopt};
+  }
   static const bool stable = [] {
     const auto* v = std::getenv("GUFO_STABLE_PREFILL");
     return v && std::string_view(v) == "1";

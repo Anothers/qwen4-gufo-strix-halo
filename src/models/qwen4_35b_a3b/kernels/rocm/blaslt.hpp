@@ -58,6 +58,11 @@ public:
                              __half* out, int m, int n, int k,
                              std::string* error_msg, bool panel_input = false);
 
+  [[nodiscard]] bool GemmF16Pair(const __half* w1, const __half* w2,
+                                 const __half* input, __half* out1,
+                                 __half* out2, int m1, int m2, int n, int k,
+                                 std::string* error_msg);
+
   pp::Workspace panels_;
   bool CanBlockOutput(const void* weight, int n);
 

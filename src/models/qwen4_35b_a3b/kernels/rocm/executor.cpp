@@ -4340,14 +4340,11 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       if (has_f16_cache) {
         const auto* w_qkv = static_cast<const __half*>(l.ssm_in.f16_merged_data);
         const auto* w_z = w_qkv + static_cast<std::size_t>(channels) * H;
-        if (!blaslt_->GemmF16(w_qkv, x_half, qkv_h,
-                              static_cast<int>(channels),
-                              static_cast<int>(n_tokens), static_cast<int>(H),
-                              error_msg) ||
-            !blaslt_->GemmF16(w_z, x_half, z_h,
-                              static_cast<int>(value_dim),
-                              static_cast<int>(n_tokens), static_cast<int>(H),
-                              error_msg)) {
+        if (!blaslt_->GemmF16Pair(w_qkv, w_z, x_half, qkv_h, z_h,
+                                  static_cast<int>(channels),
+                                  static_cast<int>(value_dim),
+                                  static_cast<int>(n_tokens),
+                                  static_cast<int>(H), error_msg)) {
           return false;
         }
       } else {
@@ -4512,7 +4509,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
   if (gdn_sp) (void)hipEventRecord(ge[2], stream_);
   bool gdn_panel = false;
   const bool gdn_can_panel =
-      blaslt_ssm_out && n_tokens == 4096 &&
+      blaslt_ssm_out && n_tokens >= 4096 && n_tokens <= options_.max_batch &&
       blaslt_->CanBlockOutput(l.ssm_out.f16_merged_data, n_tokens);
   if (!GatedDeltaNet(qkv, qkv_stride, z, z_stride, s_.alpha_beta,
                      l.ssm_conv1d.f32(), l.ssm_a.f32(), l.ssm_dt.f32(),
@@ -4936,7 +4933,7 @@ bool Executor::DefaultAttention(
   // first: it is the launch that can be refused.
   const bool ctx_lt_direct =
       prefill_phase && project_output && !last_only && n_tokens >= 2048 &&
-      n_tokens <= 4096 && l.attn_out.cols == 4096 &&
+      n_tokens <= options_.max_batch && l.attn_out.cols == 4096 &&
       c.AttentionQDim() == 4096 && l.attn_out.f16_merged_data &&
       !prompt_split_active_ && !hook_ && CanUseHipBlasLtAttnOut(l, n_tokens) &&
       pp::Enabled();
@@ -4947,7 +4944,8 @@ bool Executor::DefaultAttention(
        l.attn_out.type == GgmlType::kQ8_0 &&
        l.attn_out.cols == c.AttentionQDim() && l.attn_out.cols % 32 == 0);
   const bool use_blocked_attention =
-      ctx_lt_direct && n_tokens == 4096 && pp::Enabled() &&
+      ctx_lt_direct && n_tokens >= 4096 && n_tokens <= options_.max_batch &&
+      pp::Enabled() &&
       blaslt_->CanBlockOutput(l.attn_out.f16_merged_data, n_tokens);
   const auto attend = [&](std::uint32_t first, std::uint32_t rows, bool last) {
     const std::uint32_t pos = start_pos + first;
@@ -4968,20 +4966,18 @@ bool Executor::DefaultAttention(
                 pos + dense_rows, c.num_heads, c.num_kv_heads, c.head_dim,
                 c.compress_ratio, stream_, last,
                 ctx_h
-                    ? ctx_h + (use_blocked_attention ? (first + dense_rows) * 64
-                                                     : at(dense_rows))
+                    ? (use_blocked_attention ? ctx_h : ctx_h + at(dense_rows))
                     : nullptr,
-                use_blocked_attention)) &&
+                use_blocked_attention, first + dense_rows)) &&
            (dense_rows == 0 || (last && dense_rows != rows) ||
             WmmaCausalAttention(
                 s_.q + at(0), s_.attn_gate + at(0), s.k_cache, s.v_cache,
                 nullptr, mask_words_, s_.ctx + at(0), dense_rows, pos,
                 c.num_heads, c.num_kv_heads, c.head_dim, c.compress_ratio,
                 stream_, last,
-                ctx_h
-                    ? ctx_h + (use_blocked_attention ? (first + 0) * 64 : at(0))
-                    : nullptr,
-                use_blocked_attention));
+                ctx_h ? (use_blocked_attention ? ctx_h : ctx_h + at(0))
+                      : nullptr,
+                use_blocked_attention, first));
   };
   const auto project_attn_out = [&]() -> bool {
     if (qsa_sp) (void)hipEventRecord(qe[3], stream_);
@@ -6170,7 +6166,8 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                                      : WeightType::kQ4_K;
     // At most 15 padding rows per expert. The existing FP32 workspace
     // holds twice the unpadded slot count when used as FP16.
-    if (routed_wide_tiles_ && n_tokens >= 2048 && n_tokens <= 4096 &&
+    if (routed_wide_tiles_ && n_tokens >= 2048 &&
+        n_tokens <= options_.max_batch &&
         c.hidden_size == 2048 && c.expert_ff == 512 && c.num_experts == 256 &&
         used == 8 && gate_type == WeightType::kQ4_K &&
         l.ffn_down_exps.type == GgmlType::kQ4_K && pp::Enabled()) {

@@ -676,9 +676,9 @@ BlasLt::F16IoPlan* BlasLt::GetF16IoPlan(int m, int n, int k,
 }
 
 bool BlasLt::CanBlockOutput(const void* w, int n) {
-  if (!panels_.index || !w || n != 4096)
+  if (!panels_.index || !w || n < 4096)
     return false;
-  auto* p = GetF16IoPlan(2048, n, 4096, nullptr);
+  auto* p = GetF16IoPlan(2048, 4096, 4096, nullptr);
   return p && pp::PanelOutput(panels_, w, n,
                               hipblaslt_ext::getIndexFromAlgo(p->algorithm));
 }
@@ -688,6 +688,15 @@ bool BlasLt::GemmF16(const __half* weights, const __half* input, __half* out,
                      bool panel_input) {
   if (m <= 0 || n <= 0 || k <= 0) {
     AssignError(error, "hipBLASLt F16 dimensions must be positive");
+    return false;
+  }
+  if (panels_.index && n > 4096 && m >= 2048 && k >= 2048 &&
+      panels_.index->find(weights) != panels_.index->end()) {
+    auto result = pp::Project(panels_, weights, input, out, m, n, k, 0, stream_,
+                              panel_input);
+    if (result == pp::Outcome::Complete)
+      return true;
+    AssignError(error, "wide panel projection dispatch failure");
     return false;
   }
   hipblasLtMatrixLayout_t lw = GetF16WeightLayout(m, k, error);
@@ -747,6 +756,23 @@ bool BlasLt::GemmF16(const __half* weights, const __half* input, __half* out,
     }
   }
   return true;
+}
+
+bool BlasLt::GemmF16Pair(const __half* w1, const __half* w2,
+                         const __half* input, __half* out1, __half* out2,
+                         int m1, int m2, int n, int k, std::string* error) {
+  if (panels_.index && n > 4096 && k == 2048) {
+    auto r = pp::ProjectWidePair(panels_, w1, w2, input, out1, out2, m1, m2, n,
+                                 k, stream_);
+    if (r == pp::Outcome::Complete)
+      return true;
+    if (r == pp::Outcome::Error) {
+      AssignError(error, "wide panel pair projection dispatch failure");
+      return false;
+    }
+  }
+  return GemmF16(w1, input, out1, m1, n, k, error) &&
+         GemmF16(w2, input, out2, m2, n, k, error);
 }
 
 }  // namespace gufo::models::qwen4_35b_a3b::rocm
