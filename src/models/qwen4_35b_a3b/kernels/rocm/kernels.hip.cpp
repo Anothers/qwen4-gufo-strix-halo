@@ -7098,21 +7098,28 @@ __device__ __forceinline__ float HcScaledSilu(float value) {
 /// for every row tile. Grids up to one group keep their order. Only the
 /// block-to-tile assignment changes, so every output tile is computed by the
 /// same code from the same operands.
-constexpr unsigned kRasterTokens = 4096;
 struct RasterTile {
   unsigned token_tile;  // absolute token tile
   unsigned group_tile;  // token tile within its group
   unsigned row_tile;
   unsigned group_width;  // token tiles in this group
 };
+__device__ __forceinline__ unsigned RasterGroupTokens(std::size_t batch,
+                                                      std::size_t m,
+                                                      std::size_t k,
+                                                      unsigned block_bytes) {
+  if (m * (k / 32) * block_bytes <= (std::size_t{8} << 20))
+    return 256U;
+  return batch >= 4096 ? 1024U : 4096U;
+}
 template<int BN>
-__device__ __forceinline__ RasterTile GroupedRasterTile() {
-  constexpr unsigned kGroupTiles = kRasterTokens / BN;
-  const unsigned per_group = kGroupTiles * gridDim.y;
+__device__ __forceinline__ RasterTile GroupedRasterTile(unsigned group_tokens) {
+  const unsigned group_tiles = max(1U, group_tokens / BN);
+  const unsigned per_group = group_tiles * gridDim.y;
   const unsigned linear = (blockIdx.y * gridDim.x) + blockIdx.x;
   const unsigned group = linear / per_group;
-  const unsigned first = group * kGroupTiles;
-  const unsigned width = min(kGroupTiles, gridDim.x - first);
+  const unsigned first = group * group_tiles;
+  const unsigned width = min(group_tiles, gridDim.x - first);
   const unsigned rem = linear - (group * per_group);
   return {first + (rem % width), rem % width, rem / width, width};
 }
@@ -7171,7 +7178,8 @@ __launch_bounds__(256, 2) __global__ void W8A8BlockedWmmaGEMMKernel(
 
   // kRowsFastest launches keep their (row blocks, token blocks) grid; the
   // others take the grouped raster order.
-  const RasterTile tile = GroupedRasterTile<BN>();
+  const RasterTile tile =
+      GroupedRasterTile<BN>(RasterGroupTokens(batch, m, k, 34));
   const std::size_t r_block =
       static_cast<std::size_t>(kRowsFastest ? blockIdx.x : tile.row_tile) * BM;
   const std::size_t t_block =
@@ -11745,7 +11753,10 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   const int wave_tok = wave_id % WN;
   // Group row tiles for the narrow HC up projection. The tile grid's row
   // count is divisible by kRowGroup; every dot product keeps its K order.
-  const RasterTile tile = GroupedRasterTile<BN>();
+  const RasterTile tile = GroupedRasterTile<BN>(
+      std::size_t{kRowGroup} * BM >= m
+          ? 4096U
+          : RasterGroupTokens(batch, m, k, kRawWeights ? 64 : 34));
   const unsigned row_group = tile.row_tile / kRowGroup;
   const unsigned within =
       (tile.row_tile % kRowGroup) * tile.group_width + tile.group_tile;
@@ -12486,20 +12497,20 @@ bool UnquantizedF16Gemm(const void* w, const __half* x, float* out,
                         hipStream_t stream) {
   if (m == 0 || batch == 0 || k == 0 || k % 32 != 0)
     return false;
-  // Wide batches reuse each staged fragment across twice the rows and
-  // tokens (router 0.61 to 0.52 ms, GDN alpha/beta 0.14 to 0.09 ms at 4,096
-  // tokens). Every output keeps its two K16 chains in K order.
-  if (batch >= 1024) {
+  // Every tile keeps each output's two K16 chains in K order. Qwen4 prefill
+  // runs 4,096+ rows faster in 128 x 64 tiles and 1,024+ in 128 x 128 (PR #2068).
+  const auto launch = [&]<int BM, int BN>() {
     hipLaunchKernelGGL(
-        (DenseF16GEMMKernel<128, 128, 2, 2, 4, 1, false, false, false, true>),
-        dim3((batch + 127) / 128, (m + 127) / 128), dim3(kThreads), 0, stream,
-        w, x, out, batch, m, k);
-    return true;
-  }
-  hipLaunchKernelGGL(
-      (DenseF16GEMMKernel<64, 64, 2, 2, 4, 1, false, false, false, true>),
-      dim3((batch + 63) / 64, (m + 63) / 64), dim3(kThreads), 0, stream, w, x,
-      out, batch, m, k);
+        (DenseF16GEMMKernel<BM, BN, 2, 2, 4, 1, false, false, false, true>),
+        dim3((batch + BN - 1) / BN, (m + BM - 1) / BM), dim3(kThreads), 0,
+        stream, w, x, out, batch, m, k);
+  };
+  if (batch >= 4096)
+    launch.template operator()<128, 64>();
+  else if (batch >= 1024)
+    launch.template operator()<128, 128>();
+  else
+    launch.template operator()<64, 64>();
   return true;
 }
 
