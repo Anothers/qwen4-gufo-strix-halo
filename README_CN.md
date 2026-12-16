@@ -34,7 +34,7 @@
 
 ## 为什么满挂 `220/220` LoRA？—— 质量收益与零损耗工程优化
 
-社区常见跑分通常会卸掉 LoRA 以免拖慢速度，但真实代码与推理业务需要全层挂载微调适配器。我们完整绑定了全部 40 层共 **`220/220` 对 LoRA 权重**（`r=16, alpha=32, scale=1.0`，原始 F16 GGUF 仅 `36.56 MiB`）：
+社区常见跑分通常会卸掉 LoRA 以免拖慢速度，但真实代码与推理业务需要全层挂载微调适配器。我们采用开源社区作者 [@wolfiesch](https://huggingface.co/wolfiesch) 发布的 **[wolfiesch/Qwen4-35B-A3B-omp-v3-lora](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora)**（编码 Agent 微调 LoRA，`r=16, alpha=32, scale=1.0`，原始 F16 GGUF 仅 `36.56 MiB`），完整绑定全部 40 层共 **`220/220` 对 LoRA 权重**：
 - **10 层全注意力（QSA）**：`q_proj / k_proj / v_proj / o_proj`
 - **30 层线性注意力（GDN）**：`in_proj_qkv`（自动块对角拆分 `block_diag_split=30`）、`in_proj_z / out_proj`
 - **40 层共享专家（Shared Expert）**：`gate_proj / up_proj / down_proj`
@@ -104,4 +104,6 @@ export GUFO_SPARSE_UNION_CAP=640
 
 ## 致谢与协议
 
-本项目基于 [gufo-org/gufo](https://github.com/gufo-org/gufo) 二次开发，遵循原仓库 **MIT License**（见 [LICENSE](LICENSE)）。
+- **LoRA 与配套 MTP 草稿头**：感谢 [@wolfiesch](https://huggingface.co/wolfiesch) 开源 **[wolfiesch/Qwen4-35B-A3B-omp-v3-lora](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora)** 与 **[wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF)**。
+- **基座模型**：**[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**。
+- **推理引擎上游**：本项目基于 [gufo-org/gufo](https://github.com/gufo-org/gufo) 二次开发，遵循原仓库 **MIT License**（见 [LICENSE](LICENSE)）。

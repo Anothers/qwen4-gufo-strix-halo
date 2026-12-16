@@ -39,7 +39,7 @@ High-throughput **pure-GPU (no NPU)** ROCm/HIP kernel, scheduler, and LoRA optim
 
 ## Why Full `220/220` LoRA — Quality Gains & Zero-Tax Optimization
 
-Most community benchmarks drop LoRA adapters to avoid runtime overhead. In real coding/reasoning production, we keep a full-depth LoRA adapter (`r=16, alpha=32, scale=1.0`, `36.56 MiB` F16 GGUF) bound to **all `220/220` target projections** across all 40 layers:
+Most community benchmarks drop LoRA adapters to avoid runtime overhead. In real coding/reasoning production, we keep **[wolfiesch/Qwen4-35B-A3B-omp-v3-lora](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora)** (`r=16, alpha=32, scale=1.0`, `36.56 MiB` F16 GGUF, coding-agent LoRA by [@wolfiesch](https://huggingface.co/wolfiesch)) bound to **all `220/220` target projections** across all 40 layers:
 - **10 QSA layers**: `q_proj`, `k_proj`, `v_proj`, `o_proj` (40 pairs)
 - **30 GDN (Gated DeltaNet) layers**: `in_proj_qkv` (`block_diag_split=30`), `in_proj_z`, `out_proj` (60/90 split-mapped pairs)
 - **40 Shared-Expert MLP layers**: `gate_proj`, `up_proj`, `down_proj` (120 pairs)
@@ -130,5 +130,7 @@ export GUFO_SPARSE_UNION_CAP=640        # Set 0 for uncapped exact sparse prefil
 
 ## Credits & License
 
+- **LoRA & MTP Draft Weights**: **[wolfiesch/Qwen4-35B-A3B-omp-v3-lora](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-lora)** and **[wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF](https://huggingface.co/wolfiesch/Qwen4-35B-A3B-omp-v3-mtp-GGUF)** by [@wolfiesch](https://huggingface.co/wolfiesch).
+- **Base Model**: **[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**.
 - Built on **[gufo-org/gufo](https://github.com/gufo-org/gufo)** — huge thanks to the upstream Gufo contributors for the Strix Halo foundation and PRs `#1759`, `#1814`, `#1861`, `#1935`, `#1937`, `#2018`, `#2035`, `#2062`, `#2068`.
 - Licensed under the **MIT License** — see [LICENSE](LICENSE).
