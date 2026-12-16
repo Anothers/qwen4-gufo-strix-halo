@@ -37,6 +37,39 @@ High-throughput **pure-GPU (no NPU)** ROCm/HIP kernel, scheduler, and LoRA optim
 
 ---
 
+## Why Full `220/220` LoRA — Quality Gains & Zero-Tax Optimization
+
+Most community benchmarks drop LoRA adapters to avoid runtime overhead. In real coding/reasoning production, we keep a full-depth LoRA adapter (`r=16, alpha=32, scale=1.0`, `36.56 MiB` F16 GGUF) bound to **all `220/220` target projections** across all 40 layers:
+- **10 QSA layers**: `q_proj`, `k_proj`, `v_proj`, `o_proj` (40 pairs)
+- **30 GDN (Gated DeltaNet) layers**: `in_proj_qkv` (`block_diag_split=30`), `in_proj_z`, `out_proj` (60/90 split-mapped pairs)
+- **40 Shared-Expert MLP layers**: `gate_proj`, `up_proj`, `down_proj` (120 pairs)
+
+### 1. Measured Quality & Thinking-Efficiency Gains (`LoRA scale=1.0` vs Stock Base)
+
+| Eval Suite | Stock Base | Full `220/220` LoRA | Gain |
+|---|---:|---:|---|
+| **Hard15** *(hard coding + multi-turn agent + reasoning)* | `8/15` (53.3%) · `60,135 tok` · `443.1 s` | **`10/15` (66.7%)** · **`52,566 tok`** · **`378.5 s`** | **`+13.4 pt` accuracy**, **`-12.6%` tokens**, **`-14.6%` wall time** |
+| **Golden20** *(long-horizon thinking stress)* | `269,993 tok` · `2,352.2 s` | **`187,782 tok`** · **`1,812.7 s`** | **`-30.5%` redundant thinking**, **`-22.9%` wall time** |
+| **12-Task Coding / Chinese / Vision Suite** | `12/12` · `7,566 tok` · MTP accept `65.98%` | `12/12` · **`6,431 tok`** · MTP accept **`68.57%`** | **`-15.0%` tokens** (coding `-22.9%`), **`+2.6 pt` MTP accept** |
+
+### 2. How We Turned `-16.9%` LoRA Tax Into a Net Speedup
+
+Naive runtime LoRA (`B(A(x))` per layer) originally dropped `16K` prefill by **`-16.9%`** (`3,253 → 2,704 tok/s`) and decode by **`-8.6%`** (`128.6 → 117.6 tok/s`). We eliminated this penalty end-to-end:
+
+1. **Load-Time F16 Pre-Merged Weight Cache (`f16_cache=200/200`, `2.62 GiB`, `114 ms` build)** (`lora_adapter.hip`):
+   - At startup, base weights are dequantized and merged in memory (`W_merged = W_base + (alpha/r) * scale * (B @ A)`) into permanent F16 slabs — **no offline re-quantization** (avoiding quantization dead-zones where small LoRA deltas get rounded away in `Q4_K`), while preserving instant `GUFO_QWEN4_LORA_SCALE` / adapter hot-swapping.
+2. **110 Packed Panel Projection Views (`[PP_W5]`)** (`pp_projection.hpp`):
+   - Prefill consumes the pre-merged F16 cache directly as hardware-tiled panel views, **skipping both dynamic LoRA matmuls and live Q4/Q8 weight dequantization**.
+   - **Measured result (`gufo bench`, identical machine)**: full `220/220` LoRA (`pp4096 = 4,149`, `pp16384 = 4,206`) is actually **faster than no-LoRA** (`pp4096 = 4,110`, `pp16384 = 4,197`).
+3. **GDN Block-Diagonal Split Binding (`block_diag_split=30`)**:
+   - Automatically splits and binds PEFT `linear_attn.in_proj_qkv` adapters across Gufo's fused GDN projection layouts so all `220/220` pairs execute cleanly with zero skipped layers.
+4. **Dedicated Low-Batch Decode HIP Kernels & Pinned F16 Algos**:
+   - Unrolled `lora_down`/`lora_up` HIP kernels with activation reuse for non-cached paths, plus 16 pinned hipBLASLt F16 algorithms (`GUFO_QWEN4_F16_ALGOS`) for deterministic **`0/42` bit-exact** parity.
+5. **LoRA-Aligned MTP v2 Draft Head (`Q8D_Q4E`)**:
+   - Keeps speculative draft acceptance at **`85.9%` (1x) / `88.9%` (4x)** under the LoRA-adapted token distribution instead of degrading when strong adapters shift logits.
+
+---
+
 ## Key Optimizations Over Upstream Gufo
 
 All 14 commits on top of upstream `gufo` (`816c2f8`) are preserved with clean, auditable history:
