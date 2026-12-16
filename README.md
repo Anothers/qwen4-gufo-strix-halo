@@ -1,153 +1,101 @@
-# Gufo: The ***Open Source*** Strix Halo AI engine
+# Qwen4-35B-A3B on AMD Strix Halo (`gfx1151`, Pure GPU) — Custom Gufo
 
-<p align="center">
-  <img src="assets/gufo-logo.jpg" alt="Gufo logo" width="180">
-</p>
+[English](README.md) | [中文说明](README_CN.md) | [Upstream Gufo README](docs/UPSTREAM_README.md)
 
-<p align="center">
-  <a href="https://github.com/gufo-org/gufo/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/gufo-org/gufo?label=release&amp;logo=github&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="https://gufo.blog/docs"><img alt="Documentation" src="https://img.shields.io/badge/docs-gufo.blog-2f5d3a?logo=readthedocs&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="docs/extension-api.md#versions"><img alt="Extension API series" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fgufo-org%2Fgufo%2Fmain%2Finclude%2Fgufo%2Fext%2Fapi-series.json&amp;query=%24.minor&amp;prefix=0.&amp;label=extension%20API&amp;logo=cplusplus&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/gufo-org/gufo?logo=opensourceinitiative&amp;logoColor=white&amp;style=flat&amp;labelColor=141714&amp;color=2f5d3a"></a>
-</p>
+[![License: MIT](https://img.shields.io/badge/License-MIT-2f5d3a.svg)](LICENSE)
+[![Target: gfx1151](https://img.shields.io/badge/AMD_GPU-Radeon_8060S_(gfx1151)-ed1c24.svg)](#)
+[![KV Cache: FP16](https://img.shields.io/badge/KV_Cache-FP16_Lossless-0a7ea4.svg)](#)
+[![Parity: Bit-Exact](https://img.shields.io/badge/T%3D0_Parity-0%2F42_Bit--Exact-2f5d3a.svg)](#)
 
-Gufo is an open-source inference engine for one machine: AMD Strix Halo, the
-Ryzen AI MAX+ 395 with its Radeon 8060S (`gfx1151`) and up to 128 GiB of
-unified memory. It serves text, embedding, speech, image and video models over
-OpenAI-compatible APIs, from a single binary with kernels tuned for that chip.
-It runs on Linux, where releases are built and tested, and natively on
-Windows.
+High-throughput **pure-GPU (no NPU)** ROCm/HIP kernel, scheduler, and LoRA optimizations for **Qwen4-35B-A3B** on **AMD Strix Halo** (`Ryzen AI Max+ 395` / `Radeon 8060S`, `gfx1151`, 128 GB LPDDR5X unified memory), built on top of [gufo-org/gufo](https://github.com/gufo-org/gufo) (MIT License).
 
-Gufo supports one model per use case, the best that fits, and checks each one
-against the original before optimizing it. Its cache is built for coding agents
-that resend long conversations, and extensions let you bring your own model.
+---
 
-## Models
+## Performance Summary
 
-| Model | What it does | Weights license |
-| --- | --- | --- |
-| [Qwen3.8 Flash-Next](docs/models/qwen3.8-flash-next.md) | Text and images | [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE) |
-| [Qwen3.8 27B](docs/models/qwen3.8-27b.md) | Text and images | Apache 2.0 |
-| [Qwen4 35B-A3B](docs/models/qwen4-35b-a3b.md) | Text and images | Apache 2.0 |
-| [DeepSeek V4 Flash](docs/models/deepseek-v4-flash.md) | Text | MIT |
-| [Inkling 2 Mini](docs/models/inkling-2-mini.md) | Text and images | Apache 2.0 |
-| [EmbeddingGemma 2](docs/models/embeddinggemma-2.md) | Embeddings for text, images, audio and video | Apache 2.0 |
-| [Qwen3-Reranker 0.6B](docs/models/qwen3-reranker-0.6b.md) | Reranking search results | Apache 2.0 |
-| [Qwen3-ASR 1.7B](docs/models/qwen3-asr.md) | Speech to text | Apache 2.0 |
-| [Qwen3-TTS 1.7B](docs/models/qwen3-tts.md) | Text to speech and voice cloning | Apache 2.0 |
-| [Qwen-Image-2.1](docs/models/qwen-image-2.1.md) | Image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE), non-commercial |
-| [Qwen-Image-2.1-Turbo](docs/models/qwen-image-2.1.md#qwen-image-21-turbo) | Eight-step image generation and editing | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/blob/main/LICENSE), non-commercial |
-| [MiniMax H3](docs/models/minimax-h3.md) | Video with sound | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) |
-| [Loom packages](docs/models/loom.md) | Every [loom-fun](https://huggingface.co/loom-fun) text package on AMD Loom kernels | Each model's own |
+- **Hardware**: AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, **Pure GPU — XDNA2 NPU unused**) / 128 GB LPDDR5X / ROCm 10.0
+- **Stack**: `Qwen4-35B-A3B` (`Q4_K_parity`) + Full LoRA (`220/220` pairs, `scale=1.0`, F16 pre-merged cache `200/200`) + `MTP v2` (`Q8D_Q4E`) + `BF16 Vision` + **Unquantized FP16 KV Cache** + `524K` Context + `4` Concurrent Sessions
 
-Each model page lists the files to download, the modes and the measured speed.
-Gufo's own code is MIT; the weights keep their publishers' terms.
+### 1. Prefill & Standard `gufo bench` (`tok/s`)
 
-Extensions add more models without changing Gufo. With `gufo` set up as in the
-[quickstart](#quickstart), install a reviewed one from the
-[extension registry](https://github.com/gufo-org/gufo-extension):
+| Measurement | 4K / 8K | 16K / 18K | 32K | Notes |
+|---|---:|---:|---:|---|
+| **`gufo bench` (4K fixed chunk)** | `4,149` / `4,182` | **`4,206`** | `4,142` | Peak **`4,257`**; `tg128` **`185.9`** (peak `187.6`; base w/o MTP `77.7`) |
+| **Pure-GPU 16K Wide Prefill** *(standalone `serve`, no MTP/cache)* | `4,223` *(8K)* | **`4,365`** *(16K)* | `4,339` | Pure GPU kernel body peak **`4,480 tok/s`** (`16K`, `3.36 s`) |
+| **Full-Stack Production API** *(LoRA + MTP + Vision + 524K + Cache)* | **`4,127`** *(8K)* | `4,088` *(18K)* | `4,095` | `8K` cold TTFT **`1.98 s`** (uncached) |
 
-```sh
-gufo extension install lfm3
+### 2. Multi-Stream Serving Decode (`1–4` Concurrent, Production API, `T = 0`, Uncached)
+
+| Workload | Streams | Engine Decode Agg (`tok/s`) | Per-Stream Avg (`tok/s`) | End-to-End E2E (`tok/s`) |
+|---|---:|---:|---:|---:|
+| **Code Editing** *(~1.3K-tok real Python file edit)* | 1 / 2 / 3 / 4 | `334.4` / `337.4` / `354.4` / **`363.0`** | `334.4` / `168.7` / `118.1` / `90.7` | `299.5` / `301.8` / `310.9` / **`314.9`** |
+| **Structured JSON** *(official Gufo `json_records`)* | 1 / 2 / 3 / 4 | `184.9` / `234.5` / `275.3` / **`334.7`** | `184.9` / `117.3` / `91.8` / `83.7` | `169.5` / `201.5` / `231.5` / **`288.6`** |
+| **Code Generation** *(C++/Python/Rust/Go from scratch)* | 1 / 2 / 3 / 4 | `169.3` / `225.0` / `276.2` / **`283.9`** | `169.3` / `112.5` / `92.1` / `71.0` | `159.5` / `201.6` / `245.3` / **`247.9`** |
+| **Chinese High-Reasoning** *(`reasoning=high`)* | 1 / 2 / 3 / 4 | `104.2` / `148.5` / `181.2` / **`200.3`** | `104.2` / `74.2` / `60.4` / `50.1` | `100.4` / `140.1` / `165.2` / **`181.6`** |
+
+> **Verification**: Pure GPU (0 NPU) · FP16 KV Cache · `T=0` 21-prompt suite **`0/42` bit-exact** (1x & 4x) · 34K Needle-in-a-Haystack (15%/50%/85%) **`3/3 PASS`** · BF16 Vision **`PASS`** · Zero register spills (`spill=0`) across all custom HIP kernels.
+
+---
+
+## Key Optimizations Over Upstream Gufo
+
+All 14 commits on top of upstream `gufo` (`816c2f8`) are preserved with clean, auditable history:
+
+1. **Zero-Overhead Pre-Merged F16 LoRA & Packed Projection Views** (`lora_adapter.hip`, `pp_projection.hpp`):
+   - Pre-merges `200/200` F16 adapter pairs (`2.62 GiB`) and packs `110` projection views (`[PP_W5]`) directly for panel GEMM, eliminating live Q4/Q8 dequantization so full `220/220` LoRA runs with zero slowdown.
+2. **Single-Wave `32×256` GDN WY WMMA V2 Kernel** (`1678c4d`):
+   - Eliminates `y_ring` overhead in the 30 Gated DeltaNet layers (`vgpr=240, spill=0, priv=0`, 0-bit-diff).
+3. **16K Wide Prefill & Multi-Slice Panel Outputs** (`49a201e`, `53ca697`):
+   - Unlocks `16,512`-token wide prefill chunks (`GUFO_WIDE_PREFILL=1`, hot-configurable via `GUFO_WIDE_PREFILL_CHUNK` with `+128` tail absorption), shared `PackInput<2048>` via `BlasLt::GemmF16Pair`, and multi-slice direct panel outputs for 30L GDN `ssm_out` and 10L QSA `attn_out`.
+4. **Pair-Row Vec4 `HcCombine` Kernel (80× LDS Reduction)** (`ffda24c`, `47c93f1`):
+   - `HcCombineVec4PairRowsKernel` drops LDS usage from `20,608 B` to **`256 B`**, cuts `block_out` reads 4×→1×, shares `gamma`/`inject_w` across paired tokens (`vgpr=91/94, spill=0`), and uses non-temporal residual stores (`GUFO_NT_RES=1`).
+5. **Zero-Extra-LDS Capped Sparse Attention (`kWmmaUnionCap=640`)** (`1123202`):
+   - Ports upstream PR `#2062` `kWmmaUnionCap=640` (`GUFO_SPARSE_UNION_CAP`, set `0` for exact uncapped) to both `WmmaCausalAttentionKernel` and `CompactAttentionKernel` with 16-bit packed `high_index`, reusing idle 16B-aligned `k_lds` for **0 extra LDS bytes** (`32K` QSA `-192 ms`).
+6. **Wave32 Q4_K Decode, Batched MoE & Speculative Verification** (`f538d8e..76d665d`, `16ea96e`):
+   - Fused shared-expert gate/up, Wave32 Q4_K projection layouts, MoE expert grouping reuse, `BatchAttention`, HIP Graph decode capture, `Prompt Lookup + MTP v2`, plus ported upstream PRs `#1759`, `#1814`, `#1861`, `#1935`, `#1937`, `#2018`, `#2035`, `#2068`.
+7. **In-Process GPU Vision EmbedCache** (`src/families/qwen/vision/encoder.hip`):
+   - Zero-idle-VRAM LRU cache with single-flight dedup for repeated multimodal image frames.
+
+---
+
+## Build Instructions (Linux / ROCm / `gfx1151`)
+
+```bash
+cmake -S . -B build -G Ninja \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
+  -DGUFO_EXTENSIONS=qwen4_35b_a3b \
+  -DBUILD_TESTING=OFF
+
+cmake --build build --target gufo
 ```
 
-[Extensions](docs/extensions.md) explains what that runs and how to trust it;
-the [catalogue](https://gufo.blog/extensions) lists the official and community
-extensions.
+## Recommended Runtime Flags
 
-## Quickstart
+```bash
+export GPU_MAX_HW_QUEUES=1
+export GUFO_STABLE_PREFILL=1
+export GUFO_SHARE_COMPLETE=1
+export GUFO_NT_RES=1
+export GUFO_BATCH_ATTN=1
+export GUFO_GDN_WY_WMMA=1
+export GUFO_WIDE_PREFILL=1
+export GUFO_SPARSE_UNION_CAP=640        # Set 0 for uncapped exact sparse prefill
+# Optional: export GUFO_WIDE_PREFILL_CHUNK=8192 for lower mixed-concurrency TTFT
+# Optional: export GUFO_QWEN4_LORA=/path/to/lora-f16.gguf GUFO_QWEN4_LORA_SCALE=1.0
 
-Download Qwen3.8 Flash-Next and its DFlash2 draft model:
-
-```sh
-hf download unsloth/Qwen3.8-Flash-Next-GGUF \
-  --revision d96201194f103c906994f283f504209dc8d2a10c \
-  --include "UD-Q4_K_XL/*" \
-  --local-dir models/flash-next
-hf download incoai/Qwen3.8-Flash-Next-DFlash2-GGUF \
-  --revision 4f5a39be8f0a9e9a573ac9824251830a8f4096d9 \
-  --include "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf" \
-  --local-dir models/flash-next
+./build/gufo serve \
+  --host 127.0.0.1 --port 8081 --sessions 4 \
+  llm \
+  --model /path/to/Qwen4-35B-A3B-Q4_K_parity.gguf \
+  --mmproj /path/to/mmproj-BF16.gguf \
+  --speculative mtp --mtp-model /path/to/mtp-Q8D_Q4E.gguf \
+  --context 524288 \
+  --reasoning-effort high --reasoning-budget 10000
 ```
 
-Define `gufo` to run in the container, with the GPU and the models folder:
+## Credits & License
 
-```sh
-gufo() {
-  podman run --rm -it --network host \
-    --userns=keep-id:uid=1000,gid=1000 --group-add keep-groups \
-    --device /dev/kfd --device /dev/dri --device /dev/accel/accel0 \
-    --ulimit memlock=-1 \
-    -v ./models:/models:ro \
-    -v gufo-extensions:/home/gufo/.local/share/gufo/extensions \
-    ghcr.io/gufo-org/toolboxes/gufo-runtime:latest gufo "$@"
-}
-```
-
-Serve the model, then ask it something from another terminal:
-
-```sh
-gufo serve llm --served-model-name flash-next \
-  --model /models/flash-next/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
-  --speculative dflash2 --dflash-model /models/flash-next/Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf
-
-curl http://localhost:8080/v1/chat/completions -H "Content-Type: application/json" \
-  -d '{"model": "flash-next", "messages": [{"role": "user", "content": "Say something"}]}'
-```
-
-Any OpenAI client works with the base URL `http://localhost:8080/v1`: Open
-WebUI, the OpenAI SDKs, Codex and other agents. If the GPU isn't found, see
-[troubleshooting](docs/troubleshooting.md#the-gpu-isnt-found). For the Debian
-package, Nix, a source build or Windows, see [install](docs/install.md).
-
-## Documentation
-
-The documentation is on [gufo.blog/docs](https://gufo.blog/docs), one version
-per release, and in [`docs/`](docs/README.md) for the development version.
-
-- **Get started:** [install](docs/install.md), [models](docs/models/README.md),
-  [command line](docs/cli.md), [server API](docs/server.md).
-- **Run it well:** [cache](docs/cache.md),
-  [troubleshooting](docs/troubleshooting.md), [benchmarks](docs/benchmarks.md),
-  [versions](docs/versions.md).
-- **Extend it:** [extensions](docs/extensions.md),
-  [writing an extension](docs/writing-extensions.md),
-  [extension API](docs/extension-api.md).
-
-The [changelog](CHANGELOG.md) and [releases](https://github.com/gufo-org/gufo/releases)
-list what changed.
-
-## Principles
-
-- **One machine.** Every kernel is tuned for Strix Halo with 128 GiB. Smaller
-  memory configurations work for the models that fit.
-- **The best model per use case.** Fewer models means less code to maintain and
-  more time to optimize and test each one. Each model keeps its own kernels, so
-  a change to one can't break another.
-- **Quality before speed.** Every model has a quality report that compares it
-  with an independent reference; an optimization that changes the output isn't
-  one.
-- **Real workloads.** Concurrent requests, cancellation and long conversations
-  are first-class, not afterthoughts.
-- **Small production footprint.** Few runtime dependencies; development and
-  reference tools stay out of the package.
-
-## Contributing
-
-Contributions are welcome: Gufo needs the Strix Halo community to keep
-improving. [CONTRIBUTING.md](CONTRIBUTING.md) explains what belongs in Gufo
-and what belongs in an extension. To add a model without changing Gufo,
-[write an extension](docs/writing-extensions.md).
-
-Community projects built on Gufo include
-[Gufo RDMA for Dual Strix Halo](https://github.com/neuhaus/gufo), which runs
-models across two machines and isn't merged yet.
-
-## License
-
-Gufo's original code is [MIT licensed](LICENSE). Its design builds on other
-open-source engines, listed in [reference projects](docs/reference-projects.md). Adapted code and dependencies
-keep their own notices in [NOTICE](NOTICE),
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `licenses/`, installed
-under `share/licenses/gufo`. Model weights aren't bundled and keep their
-publishers' terms.
+- Built on **[gufo-org/gufo](https://github.com/gufo-org/gufo)** — huge thanks to the upstream Gufo contributors for the Strix Halo foundation and PRs `#1759`, `#1814`, `#1861`, `#1935`, `#1937`, `#2018`, `#2035`, `#2062`, `#2068`.
+- Licensed under the **MIT License** — see [LICENSE](LICENSE).
