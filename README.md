@@ -33,7 +33,15 @@ High-throughput **pure-GPU (no NPU)** ROCm/HIP kernel, scheduler, and LoRA optim
 | **Code Generation** *(C++/Python/Rust/Go from scratch)* | 1 / 2 / 3 / 4 | `169.3` / `225.0` / `276.2` / **`283.9`** | `169.3` / `112.5` / `92.1` / `71.0` | `159.5` / `201.6` / `245.3` / **`247.9`** |
 | **Chinese High-Reasoning** *(`reasoning=high`)* | 1 / 2 / 3 / 4 | `104.2` / `148.5` / `181.2` / **`200.3`** | `104.2` / `74.2` / `60.4` / `50.1` | `100.4` / `140.1` / `165.2` / **`181.6`** |
 
-> **Verification**: Pure GPU (0 NPU) · FP16 KV Cache · `T=0` 21-prompt suite **`0/42` bit-exact** (1x & 4x) · 34K Needle-in-a-Haystack (15%/50%/85%) **`3/3 PASS`** · BF16 Vision **`PASS`** · Zero register spills (`spill=0`) across all custom HIP kernels.
+> **Verification**: Pure GPU (0 NPU) · FP16 KV Cache · `T=0` 21-prompt suite **`0/42` bit-exact** (1x & 4x) · 34K Needle-in-a-Haystack (10%/50%/90%) **`3/3 PASS`** · BF16 Vision **`PASS`** · Zero register spills (`spill=0`) across all custom HIP kernels.
+
+### 3. `W8` (`v1.1.0`) Highlights — Upstream High-Value Lossless Ports
+
+- **Numbered-line Prompt Lookup (`#2140`)**: Automatically strips line-number prefixes (`12: `, `cat -n`, `12→`) during speculative suffix matching for coding agents; live surgical edit verified with `lookup_accepted` active (`193.36 tok/s` decode).
+- **Binary-Search Full-Vocab Sampled Verification (`#2140`)**: Replaces `O(V)` sort on `top_k=0` sampled speculative verification with exact `O(V)` binary-search `ProposalSupport` (`133.57 tok/s` C1 / `182.82 tok/s` C4 at `T=0.7, top_k=0`).
+- **Deep-Context & Decode Kernel Upgrades (`#2088`)**: Fixed-grid `SelectScoreKernel` (`kSelectScoreGroups=128`), side-stream overlapped `IndexerDecodeFused`, chunk-first epilogue/MTP grids, LDS `PenaltyArgmaxSpanKernel`, and `2×16` sketch wave geometry — **`32K` deep-context decode reaches `133.21 tok/s`** (`PP 4,113.3 tok/s`) and **`T0_21 C4` reaches `221.45 tok/s`** (`0/42` bit-exact).
+- **Eager 4-Token Indexer Block Pooling (`#2151`, Snapshot Payload `v21`)**: Pools completed indexer blocks on every pass (before the 2,048-token budget too), shrinking each prefix checkpoint by **~11–12 MiB** with bit-identical post-budget cache hits (`2,176 ms → 590 ms`).
+- **Tool-Call JSON Constraint Fix (`#2141`)**: Allows JSON tool-call syntax without requiring a closing literal.
 
 ---
 

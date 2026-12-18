@@ -304,8 +304,9 @@ __global__ void HcMixEpilogueKernel(const float* xn, const float* gate,
   if constexpr (kStreams != 0) {
     streams = kStreams;
   }
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  // Chunks vary fastest: consecutive blocks read one token's rows.
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   const std::size_t hc_dim = static_cast<std::size_t>(streams) * hidden;
   const float* x = xn + static_cast<std::size_t>(t) * hc_dim;
   const float* g = gate + static_cast<std::size_t>(t) * hc_dim;
@@ -377,8 +378,8 @@ __global__ void HcMixEpilogueKernel(const float* xn, const float* gate,
     for (std::uint32_t w = 0; w < blockDim.x / warpSize; ++w) {
       total += partial[threadIdx.x][w];
     }
-    inject[(static_cast<std::size_t>(t) * streams + threadIdx.x) * gridDim.y +
-           blockIdx.y] = total;
+    inject[(static_cast<std::size_t>(t) * streams + threadIdx.x) * gridDim.x +
+           blockIdx.x] = total;
   }
 }
 
@@ -401,8 +402,8 @@ __global__ void HcMixEpilogueVec4Kernel(const XnT* xn, const float* gate,
                                         const float* inject_w, float* mixed,
                                         float* inject, std::uint32_t hidden) {
   constexpr std::uint32_t kStreams = 4;
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
   const XnT* x = xn + static_cast<std::size_t>(t) * hc_dim;
   float4 v[kStreams];
@@ -461,8 +462,8 @@ __global__ void HcMixEpilogueVec4Kernel(const XnT* xn, const float* gate,
     for (std::uint32_t w = 0; w < blockDim.x / warpSize; ++w) {
       total += partial[threadIdx.x][w];
     }
-    inject[(static_cast<std::size_t>(t) * kStreams + threadIdx.x) * gridDim.y +
-           blockIdx.y] = total;
+    inject[(static_cast<std::size_t>(t) * kStreams + threadIdx.x) * gridDim.x +
+           blockIdx.x] = total;
   }
 }
 
@@ -3818,25 +3819,10 @@ __device__ __forceinline__ v16h LoadFrag(const __half* p) {
   return cvt.f;
 }
 
-template<bool kRows = false>
-__global__ void SelectScoreKernel(
-    const float* q, const __half* blocks, float* scores, std::uint32_t n_tokens,
-    const std::uint32_t* start_pos, std::uint32_t first_token,
-    std::uint32_t ratio, std::uint32_t budget, std::uint32_t max_blocks,
-    [[maybe_unused]] AttentionBatchTable table = {}) {
+__device__ __forceinline__ float SelectScoreBlock(
+    const float* __restrict__ row_query, const __half* __restrict__ blocks,
+    std::uint32_t b) {
 #pragma clang fp reassociate(off)
-  const auto t0 = blockIdx.x;
-  if constexpr (kRows)
-    blocks = table.sessions[table.rows[t0].session].blocks;
-  const auto complete =
-      (BatchPosition<kRows>(table, start_pos, t0) + first_token + 1) / ratio;
-  const auto b = blockIdx.y * blockDim.x + threadIdx.x;
-  // The position comes from the device, the row size from the host: a block
-  // past max_blocks has no score slot in this row.
-  if (t0 >= n_tokens || complete <= budget || b >= complete || b >= max_blocks)
-    return;
-  // Load both stored halves together. Unpacking preserves their exact F32
-  // values while avoiding a separate narrow memory load for each component.
   std::uint32_t key[kSelectDim / 2];
 #pragma unroll
   for (unsigned i = 0; i < kSelectDim / 2; ++i)
@@ -3844,16 +3830,13 @@ __global__ void SelectScoreKernel(
         blocks)[std::size_t{b} * kSelectDim / 2 + i];
   float total = 0.0F;
 #if __clang_major__ >= 23
-  // Newer LLVM versions hoist queries from all four unrolled heads,
-  // overflowing the scalar register file. LLVM 23 also spills into private
-  // memory. Keep one head live without changing the FMA or reduction order.
 #pragma unroll 1
 #else
 #pragma unroll
 #endif
   for (unsigned h = 0; h < kSelectHeads; ++h) {
     __builtin_amdgcn_sched_barrier(0);
-    const auto* query = q + (std::size_t{t0} * kSelectHeads + h) * kSelectDim;
+    const auto* query = row_query + std::size_t{h} * kSelectDim;
     float partial[32];
 #pragma unroll
     for (unsigned lane = 0; lane < 32; ++lane) {
@@ -3866,8 +3849,6 @@ __global__ void SelectScoreKernel(
                    dot);
       }
       partial[lane] = dot;
-      // Bound query-load hoisting: keeping all 128 scalar values live spills
-      // registers on gfx1151. Scheduling groups retain every FMA and sum.
       if ((lane + 1) % 16 == 0)
         __builtin_amdgcn_sched_barrier(0);
     }
@@ -3879,7 +3860,33 @@ __global__ void SelectScoreKernel(
     }
     total += fmaxf(partial[0], 0.0F);
   }
-  scores[std::size_t{t0} * max_blocks + b] = total;
+  return total;
+}
+
+/// Fixed-grid striding block scores (PR #2088): avoids launching thousands of
+/// empty waves for 524K/1M max_blocks graphs at ordinary decode depths.
+template<bool kRows = false>
+__global__ void SelectScoreKernel(
+    const float* __restrict__ q, const __half* __restrict__ blocks,
+    float* __restrict__ scores, const std::uint32_t* __restrict__ start_pos,
+    std::uint32_t first_token, std::uint32_t ratio, std::uint32_t budget,
+    std::uint32_t max_blocks, [[maybe_unused]] AttentionBatchTable table = {}) {
+  const auto t0 = blockIdx.x;
+  if constexpr (kRows)
+    blocks = table.sessions[table.rows[t0].session].blocks;
+  const std::uint32_t complete = min(
+      (BatchPosition<kRows>(table, start_pos, t0) + first_token + 1) / ratio,
+      max_blocks);
+  if (complete <= budget)
+    return;
+  const float* row_query = q + std::size_t{t0} * kSelectHeads * kSelectDim;
+  float* row_scores = scores + std::size_t{t0} * max_blocks;
+  for (std::uint32_t base = blockIdx.y * blockDim.x; base < complete;
+       base += gridDim.y * blockDim.x) {
+    const std::uint32_t b = base + threadIdx.x;
+    if (b < complete)
+      row_scores[b] = SelectScoreBlock(row_query, blocks, b);
+  }
 }
 
 __launch_bounds__(256) __global__ void SelectScoreWmmaKernel(
@@ -4973,8 +4980,8 @@ __global__ void MoeEpilogueKernel(const float* expert_out, const float* weights,
                                   const float* shared_out, const float* gate,
                                   std::uint32_t gate_stride, float* out,
                                   std::uint32_t k, std::uint32_t dim) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= dim) {
     return;
   }
@@ -5023,8 +5030,8 @@ __global__ void MoeEpilogueVec4Kernel(const ExpertT* expert_out,
                                       const float* gate,
                                       std::uint32_t gate_stride, float* out,
                                       std::uint32_t k, std::uint32_t dim) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (i >= dim) {
     return;
   }
@@ -5066,8 +5073,8 @@ __global__ void MtpHiddenKernel(const float* base, const float* alt,
 __global__ void MtpHiddenVec4Kernel(const float4* base, const float4* alt,
                                     const std::int32_t* row, float4* dst,
                                     std::uint32_t width4) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= width4) {
     return;
   }
@@ -5093,8 +5100,8 @@ __global__ void MtpAddEmbeddingVec4Kernel(const float4* embedding,
                                           float4* residual,
                                           std::uint32_t hidden4,
                                           std::uint32_t streams) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= streams * hidden4) {
     return;
   }
@@ -5221,6 +5228,62 @@ __global__ void PenaltyArgmaxPartialKernel(const float* logits,
       const auto penalty = penalties.penalties[begin];
       // Preserve the CPU's FP64 operations. In particular, do not narrow
       // the adjusted logit before comparing close candidates.
+      if (penalty.repeated && repeat != 1.0F)
+        value = value <= 0 ? __dmul_rn(value, double(repeat))
+                           : __ddiv_rn(value, double(repeat));
+      value = __dadd_rn(value, -__dmul_rn(double(frequency),
+                                          double(penalty.generated_count)));
+      if (penalty.generated_count != 0)
+        value = __dadd_rn(value, -double(presence));
+    }
+    best =
+        BetterPenaltyCandidate(best, {value, static_cast<std::int32_t>(token)});
+  }
+  best = PenaltyArgmaxBlock(best, shared);
+  if (threadIdx.x == 0)
+    partial[row * kArgmaxParts + blockIdx.x] = best;
+}
+
+constexpr std::uint32_t kPenaltySpan = 4096;
+
+__global__ void PenaltyArgmaxSpanKernel(
+    const float* logits, GreedyPenaltyRows penalties, float repeat,
+    float frequency, float presence, PenaltyArgmaxCandidate* partial,
+    std::uint32_t vocab, std::uint32_t span) {
+  __shared__ PenaltyArgmaxCandidate shared[kThreads / 32];
+  __shared__ std::uint32_t entry[kPenaltySpan];
+  __shared__ std::uint32_t range[2];
+  const unsigned row = blockIdx.y;
+  const auto* src = logits + std::size_t(row) * vocab;
+  const std::uint32_t lo = blockIdx.x * span;
+  const std::uint32_t hi = min(vocab, lo + span);
+  for (std::uint32_t i = threadIdx.x; i < span; i += blockDim.x)
+    entry[i] = UINT32_MAX;
+  if (threadIdx.x < 2) {
+    const std::uint32_t bound = threadIdx.x == 0 ? lo : hi;
+    auto begin = penalties.offsets[row];
+    auto end = penalties.offsets[row + 1];
+    while (begin < end) {
+      const auto mid = begin + (end - begin) / 2;
+      if (penalties.penalties[mid].token < bound)
+        begin = mid + 1;
+      else
+        end = mid;
+    }
+    range[threadIdx.x] = begin;
+  }
+  __syncthreads();
+  for (std::uint32_t e = range[0] + threadIdx.x; e < range[1]; e += blockDim.x)
+    atomicMin(&entry[penalties.penalties[e].token - lo], e);
+  __syncthreads();
+  PenaltyArgmaxCandidate best{-INFINITY, INT32_MAX};
+  for (std::uint32_t token = lo + threadIdx.x; token < hi;
+       token += blockDim.x) {
+    if (!isfinite(src[token]))
+      continue;
+    double value = src[token];
+    if (const std::uint32_t e = entry[token - lo]; e != UINT32_MAX) {
+      const auto penalty = penalties.penalties[e];
       if (penalty.repeated && repeat != 1.0F)
         value = value <= 0 ? __dmul_rn(value, double(repeat))
                            : __ddiv_rn(value, double(repeat));
@@ -10388,12 +10451,12 @@ void HcMixEpilogue(const float* xn, const float* gate, const float* inject_w,
     mixed_q8 = nullptr;
   }
   if (streams == 4) {
-    hipLaunchKernelGGL(HcMixEpilogueKernel<4>, dim3(n_tokens, Blocks(hidden)),
+    hipLaunchKernelGGL(HcMixEpilogueKernel<4>, dim3(Blocks(hidden), n_tokens),
                        dim3(kThreads), 0, stream, xn, gate, inject_w, mixed,
                        inject, hidden, streams, mixed_q8);
     return;
   }
-  hipLaunchKernelGGL(HcMixEpilogueKernel<0>, dim3(n_tokens, Blocks(hidden)),
+  hipLaunchKernelGGL(HcMixEpilogueKernel<0>, dim3(Blocks(hidden), n_tokens),
                      dim3(kThreads), 0, stream, xn, gate, inject_w, mixed,
                      inject, hidden, streams, mixed_q8);
 }
@@ -10408,7 +10471,7 @@ void HcMixEpilogueVec4(const float* xn, const float* gate,
     return;
   }
   hipLaunchKernelGGL(HcMixEpilogueVec4Kernel<float>,
-                     dim3(n_tokens, HcInjectPartsVec4(hidden)), dim3(kThreads),
+                     dim3(HcInjectPartsVec4(hidden), n_tokens), dim3(kThreads),
                      0, stream, xn, gate, inject_w, mixed, inject, hidden);
 }
 
@@ -10425,7 +10488,7 @@ void HcMixEpilogueVec4F16(const __half* xn, const float* gate,
     return;
   }
   hipLaunchKernelGGL(HcMixEpilogueVec4Kernel<__half>,
-                     dim3(n_tokens, HcInjectPartsVec4(hidden)), dim3(kThreads),
+                     dim3(HcInjectPartsVec4(hidden), n_tokens), dim3(kThreads),
                      0, stream, xn, gate, inject_w, mixed, inject, hidden);
   if (mixed_half != nullptr) {
     NarrowActivations(mixed, mixed_half, false,
@@ -15980,9 +16043,11 @@ void SelectBlocks(const float* q, const __half* blocks, std::uint32_t* mask,
                        q, blocks, scores, n_tokens, start_pos, first_token,
                        ratio, budget, max_blocks);
   } else {
-    const dim3 grid(n_tokens, (grid_blocks + kThreads - 1) / kThreads);
-    hipLaunchKernelGGL(SelectScoreKernel<false>, grid, dim3(kThreads), 0,
-                       stream, q, blocks, scores, n_tokens, start_pos,
+    constexpr std::uint32_t kSelectScoreGroups = 128;
+    const std::uint32_t groups =
+        std::min(kSelectScoreGroups, (grid_blocks + kThreads - 1) / kThreads);
+    hipLaunchKernelGGL(SelectScoreKernel<false>, dim3(n_tokens, groups),
+                       dim3(kThreads), 0, stream, q, blocks, scores, start_pos,
                        first_token, ratio, budget, max_blocks);
   }
   constexpr std::uint32_t kNarrowMarkThreads = 1024;
@@ -16103,10 +16168,12 @@ void SelectBlocksBatch(const float* q, std::uint32_t* mask, float* scores,
   if (heads != kSelectHeads || dim != kSelectDim || n_rows == 0) {
     return;
   }
-  const dim3 grid(n_rows, (max_blocks + kThreads - 1) / kThreads);
+  constexpr std::uint32_t kSelectScoreGroups = 128;
+  const dim3 grid(n_rows, std::min(kSelectScoreGroups,
+                                   (max_blocks + kThreads - 1) / kThreads));
   hipLaunchKernelGGL(SelectScoreKernel<true>, grid, dim3(kThreads), 0, stream,
-                     q, nullptr, scores, n_rows, nullptr, 0U, ratio, budget,
-                     max_blocks, table);
+                     q, nullptr, scores, nullptr, 0U, ratio, budget, max_blocks,
+                     table);
   hipLaunchKernelGGL((SelectMarkKernel<kThreads, true>), dim3(n_rows),
                      dim3(kThreads), 0, stream, mask, scores, nullptr, 0U,
                      ratio, budget, mask_words, max_blocks, table);
@@ -16405,7 +16472,7 @@ void MoeEpilogue(const float* expert_out, const float* weights,
                  const float* shared, const float* gate,
                  std::uint32_t gate_stride, float* out, std::uint32_t n_tokens,
                  std::uint32_t k, std::uint32_t dim, hipStream_t stream) {
-  hipLaunchKernelGGL(MoeEpilogueKernel, dim3(n_tokens, Blocks(dim)),
+  hipLaunchKernelGGL(MoeEpilogueKernel, dim3(Blocks(dim), n_tokens),
                      dim3(kThreads), 0, stream, expert_out, weights, shared,
                      gate, gate_stride, out, k, dim);
 }
@@ -16421,7 +16488,7 @@ void MoeEpilogueVec4(const float* expert_out, const float* weights,
     return;
   }
   hipLaunchKernelGGL(MoeEpilogueVec4Kernel<float>,
-                     dim3(n_tokens, Blocks(dim / 4)), dim3(kThreads), 0, stream,
+                     dim3(Blocks(dim / 4), n_tokens), dim3(kThreads), 0, stream,
                      expert_out, weights, shared, gate, gate_stride, out, k,
                      dim);
 }
@@ -16432,7 +16499,7 @@ void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
                         std::uint32_t n_tokens, std::uint32_t k,
                         std::uint32_t dim, hipStream_t stream) {
   hipLaunchKernelGGL(MoeEpilogueVec4Kernel<__half>,
-                     dim3(n_tokens, Blocks(dim / 4)), dim3(kThreads), 0, stream,
+                     dim3(Blocks(dim / 4), n_tokens), dim3(kThreads), 0, stream,
                      expert_out, weights, shared, gate, gate_stride, out, k,
                      dim);
 }
@@ -16446,7 +16513,7 @@ void MtpHidden(const float* base, const float* alt, const std::int32_t* row,
                            16 ==
                        0;
   if (aligned && width % 4 == 0) {
-    hipLaunchKernelGGL(MtpHiddenVec4Kernel, dim3(n_tokens, Blocks(width / 4)),
+    hipLaunchKernelGGL(MtpHiddenVec4Kernel, dim3(Blocks(width / 4), n_tokens),
                        dim3(kThreads), 0, stream,
                        reinterpret_cast<const float4*>(base),
                        reinterpret_cast<const float4*>(alt), row,
@@ -16466,7 +16533,7 @@ void MtpAddEmbedding(const float* embedding, float* residual,
                        0;
   if (aligned && hidden % 4 == 0) {
     hipLaunchKernelGGL(
-        MtpAddEmbeddingVec4Kernel, dim3(n_tokens, Blocks(streams * hidden / 4)),
+        MtpAddEmbeddingVec4Kernel, dim3(Blocks(streams * hidden / 4), n_tokens),
         dim3(kThreads), 0, stream, reinterpret_cast<const float4*>(embedding),
         reinterpret_cast<float4*>(residual), hidden / 4, streams);
     return;
@@ -16538,8 +16605,13 @@ void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
                      hipStream_t stream) {
   if (rows == 0 || rows > 7 || vocab == 0)
     throw std::invalid_argument("invalid penalty argmax shape");
-  PenaltyArgmaxPartialKernel<<<dim3(kArgmaxParts, rows), kThreads, 0, stream>>>(
-      logits, penalties, repeat, frequency, presence, partial, vocab);
+  const std::uint32_t span = (vocab + kArgmaxParts - 1) / kArgmaxParts;
+  if (span <= kPenaltySpan)
+    PenaltyArgmaxSpanKernel<<<dim3(kArgmaxParts, rows), kThreads, 0, stream>>>(
+        logits, penalties, repeat, frequency, presence, partial, vocab, span);
+  else
+    PenaltyArgmaxPartialKernel<<<dim3(kArgmaxParts, rows), kThreads, 0, stream>>>(
+        logits, penalties, repeat, frequency, presence, partial, vocab);
   PenaltyArgmaxFinishKernel<<<rows, kThreads, 0, stream>>>(logits, partial, out,
                                                            vocab);
 }

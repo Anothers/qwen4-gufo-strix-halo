@@ -996,13 +996,12 @@ std::unique_ptr<PrefillCheckpoint> Executor::MakePrefillCheckpoint(
   view.mtp_enabled_ = source.mtp_enabled_;
   view.attention_ = source.attention_;
   view.linear_.resize(source.linear_.size());
-  view.blocks_ = c.compress_ratio > 0 && view.position_ > c.indexer_top_k
-                     ? view.position_ / c.compress_ratio
-                     : source.blocks_;
+  view.blocks_ =
+      c.compress_ratio > 0 ? view.position_ / c.compress_ratio : source.blocks_;
   view.mtp_ = source.mtp_;
   if (source.mtp_enabled_) {
     view.mtp_.position = view.position_ - 1;
-    view.mtp_.blocks = view.mtp_.position > c.indexer_top_k
+    view.mtp_.blocks = c.compress_ratio > 0
                            ? view.mtp_.position / c.compress_ratio
                            : source.mtp_.blocks;
     if (prefix > 1)
@@ -4667,6 +4666,67 @@ bool Executor::DefaultAttention(
   const bool qsa_sp = qsa_sp_env && n_tokens >= 4096 && (qsa_sp_cnt++ % 10 == 0);
   hipEvent_t qe[5]{};
   if (qsa_sp) { for (auto& e : qe) (void)hipEventCreate(&e); (void)hipEventRecord(qe[0], stream_); }
+  // PR #2088: launch fused decode indexer on side_stream_ beside Q/K/V
+  // projections when decode_overlap_ is active (and allow pre-projected rows
+  // up to kVecBatch to use fused indexer too).
+  const auto small = [](const DeviceTensor& w) {
+    return w.format_state == nullptr &&
+           (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
+            w.type == GgmlType::kBF16);
+  };
+  const bool fused_indexer =
+      sparse && s.index_k != nullptr && n_tokens <= kVecBatch &&
+      !MatrixRows(n_tokens) && small(l.indexer_k) && small(l.indexer_q) &&
+      l.indexer_k.type == l.indexer_q.type &&
+      l.indexer_k.rows == c.indexer_head_dim &&
+      l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim &&
+      l.indexer_k.cols == l.indexer_q.cols;
+  const auto launch_indexer = [&](hipStream_t stream) {
+    return IndexerDecodeFused({.wk = l.indexer_k.data,
+                               .wq = l.indexer_q.data,
+                               .type = SmallType(l.indexer_k.type),
+                               .x = x,
+                               .k = l.indexer_k.cols,
+                               .ik = s_.ik,
+                               .iq = s_.iq,
+                               .ring = s.index_k,
+                               .q_gamma = l.indexer_q_norm.f32(),
+                               .k_gamma = l.indexer_k_norm.f32(),
+                               .blocks = s.block_k,
+                               .first_block = first_block,
+                               .start_pos = pos,
+                               .n_tokens = n_tokens,
+                               .heads = c.indexer_heads,
+                               .dim = c.indexer_head_dim,
+                               .ratio = c.compress_ratio,
+                               .rotary_dim = c.rotary_dim,
+                               .theta = c.rope_theta,
+                               .eps = c.rms_eps,
+                               .capacity = index_capacity,
+                               .pool_blocks = pool_grid,
+                               .rope = s.rope,
+                               .yarn = yarn_,
+                               .state = indexer_fused_state_,
+                               .tree = tree_words_},
+                              stream);
+  };
+  bool indexed = false;
+  bool indexer_side = false;
+  if (fused_indexer && decode_overlap_ && !projections_ready &&
+      stream_ != side_stream_) {
+    if (!Check(hipEventRecord(side_start_, stream_), "indexer fork",
+               error_msg) ||
+        !Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
+               "indexer fork wait", error_msg))
+      return false;
+    indexed = launch_indexer(side_stream_);
+    if (!Check(hipEventRecord(side_done_, side_stream_), "indexer join",
+               error_msg)) {
+      (void)hipStreamSynchronize(side_stream_);
+      return false;
+    }
+    indexer_side = true;
+  }
   bool prepared = false;
   if (!l.attn_qkv.empty()) {
     const bool fused_projection =
@@ -4786,48 +4846,15 @@ bool Executor::DefaultAttention(
     StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
   }
 
-  // A sparse decode pass runs its whole indexer in one launch (see
-  // IndexerDecodeFusedKernel); other passes take the separate launches.
-  const auto small = [](const DeviceTensor& w) {
-    return w.format_state == nullptr &&
-           (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
-            w.type == GgmlType::kBF16);
-  };
   if (qsa_sp) (void)hipEventRecord(qe[1], stream_);
-  const bool indexed =
-      sparse && s.index_k != nullptr && !projections_ready &&
-      !MatrixRows(n_tokens) && small(l.indexer_k) && small(l.indexer_q) &&
-      l.indexer_k.type == l.indexer_q.type &&
-      l.indexer_k.rows == c.indexer_head_dim &&
-      l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim &&
-      l.indexer_k.cols == l.indexer_q.cols &&
-      IndexerDecodeFused({.wk = l.indexer_k.data,
-                          .wq = l.indexer_q.data,
-                          .type = SmallType(l.indexer_k.type),
-                          .x = x,
-                          .k = l.indexer_k.cols,
-                          .ik = s_.ik,
-                          .iq = s_.iq,
-                          .ring = s.index_k,
-                          .q_gamma = l.indexer_q_norm.f32(),
-                          .k_gamma = l.indexer_k_norm.f32(),
-                          .blocks = s.block_k,
-                          .first_block = first_block,
-                          .start_pos = pos,
-                          .n_tokens = n_tokens,
-                          .heads = c.indexer_heads,
-                          .dim = c.indexer_head_dim,
-                          .ratio = c.compress_ratio,
-                          .rotary_dim = c.rotary_dim,
-                          .theta = c.rope_theta,
-                          .eps = c.rms_eps,
-                          .capacity = index_capacity,
-                          .pool_blocks = pool_grid,
-                          .rope = s.rope,
-                          .yarn = yarn_,
-                          .state = indexer_fused_state_,
-                          .tree = tree_words_},
-                         stream_);
+  if (fused_indexer && !indexer_side)
+    indexed = launch_indexer(stream_);
+  if (indexer_side && !Check(hipStreamWaitEvent(stream_, side_done_, 0),
+                             "indexer join wait", error_msg)) {
+    if (!capturing_)
+      (void)hipStreamSynchronize(side_stream_);
+    return false;
+  }
   // Raw keys survive only until pooling. The ring holds the initial
   // pre-budget backlog and a batch, independently for trunk and predictor.
   if (s.index_k != nullptr && !indexed) {
@@ -4838,6 +4865,13 @@ bool Executor::DefaultAttention(
     }
     StoreRows(s_.ik, s.index_k, n_tokens, c.indexer_head_dim, pos,
               index_capacity, stream_);
+    // Before the budget nothing reads the pooled keys yet; pooling them now
+    // gives the arithmetic of the deferred pool (same rows, same kernel).
+    if (!sparse)
+      PoolIndexerBlocks(s.index_k, l.indexer_k_norm.f32(), s.block_k,
+                        first_block, pos, n_tokens, pool_grid, c.compress_ratio,
+                        c.indexer_head_dim, c.rotary_dim, c.rope_theta,
+                        c.rms_eps, index_capacity, stream_, s.rope, yarn_);
   }
   const std::uint32_t* mask = nullptr;
   if (sparse) {
@@ -5200,6 +5234,9 @@ void Executor::BatchAttention(const DeviceLayer& l, std::uint32_t il,
             rows, l.indexer_k.rows, l.indexer_k.cols, stream_);
   StoreRowsBatch(base.ik, rows, c.indexer_head_dim, capacity, table, stream_);
   if (!sparse) {
+    PoolIndexerBlocksBatch(l.indexer_k_norm.f32(), sessions, pool_grid,
+                           c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
+                           c.rope_theta, c.rms_eps, capacity, table, stream_);
     AttentionBatch(base.q, nullptr, mask_words_, base.ctx, attn_batch_partials_,
                    kAttnSplits, rows, c.num_heads, c.num_kv_heads, c.head_dim,
                    c.compress_ratio, nullptr, nullptr, 0, c.indexer_top_k,
@@ -6643,7 +6680,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
         session.position_ + static_cast<std::uint32_t>(tokens.size());
     session.continuation_hooks_->BeforeWrite(
         false, session.position_, end, session.blocks_,
-        end > c.indexer_top_k ? end / c.compress_ratio : session.blocks_);
+        c.compress_ratio > 0 ? end / c.compress_ratio : session.blocks_);
   }
   const auto ngram = session.ngram_;
   if (c.ple_layer >= 0) {
@@ -6722,8 +6759,10 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const bool sparse = c.compress_ratio > 0 && start_pos + n > c.indexer_top_k;
   const std::uint32_t complete =
       c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio : 0;
+  // Every pass pools the blocks it completes, before the budget too, so the
+  // raw ring never holds more than one incomplete block between passes.
   const std::uint32_t pool_grid =
-      sparse && complete > session.blocks_ ? complete - session.blocks_ : 0;
+      complete > session.blocks_ ? complete - session.blocks_ : 0;
   // Decode-sized batches replay as graphs; a pooling backlog (the first
   // batch past the budget) needs the wider eager grid.
   const std::uint32_t graph_pool_grid = n / std::max(c.compress_ratio, 1u) + 1;
@@ -6885,7 +6924,7 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   if (prof) GetFwdProf().DumpIfReady();
 
   session.position_ += n;
-  if (sparse) {
+  if (c.compress_ratio > 0) {
     session.blocks_ = complete;
   }
   if (session.mtp_enabled_ && prefill_phase && n > 1) {
@@ -7377,8 +7416,7 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
       kv_fork.idx_cap = session.index_capacity_;
       const std::uint32_t first_bk = session.blocks_;
       const std::uint32_t end_bk =
-          sparse && c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio
-                                         : first_bk;
+          c.compress_ratio > 0 ? (start_pos + n) / c.compress_ratio : first_bk;
       kv_fork.first_block = first_bk;
       kv_fork.n_blocks = end_bk > first_bk ? (end_bk - first_bk) : 0u;
       LaunchLoopPromptSplitKvFork(kv_fork, stream_);
@@ -8574,14 +8612,12 @@ std::uint64_t Executor::PrefillCheckpointBytes(const Session& session,
   const auto& c = config();
   auto h = MakeSnapshotHeader(c, session.mtp_enabled_, session);
   h.position = position;
-  h.blocks = c.compress_ratio > 0 && position > c.indexer_top_k
-                 ? position / c.compress_ratio
-                 : session.blocks_;
+  h.blocks =
+      c.compress_ratio > 0 ? position / c.compress_ratio : session.blocks_;
   if (session.mtp_enabled_) {
     h.mtp_position = position - 1;
-    h.mtp_blocks = h.mtp_position > c.indexer_top_k
-                       ? h.mtp_position / c.compress_ratio
-                       : session.mtp_.blocks;
+    h.mtp_blocks = c.compress_ratio > 0 ? h.mtp_position / c.compress_ratio
+                                        : session.mtp_.blocks;
     h.hidden_rows =
         std::min(position - session.position_, options_.max_speculative);
   }
@@ -8617,9 +8653,10 @@ bool Executor::RestoreSnapshot(Session& session,
   const std::uint32_t max_blocks =
       h.compress_ratio == 0 ? 0 : h.position / h.compress_ratio;
   if (h.image_count > h.position || h.position == 0 ||
-      h.position > session.max_context_ || h.blocks > max_blocks ||
+      h.position > session.max_context_ || h.blocks != max_blocks ||
       h.mtp_position > h.position ||
-      h.mtp_blocks > h.mtp_position / h.compress_ratio ||
+      // Every pass pools the blocks it completes (payload version 21).
+      h.mtp_blocks != h.mtp_position / h.compress_ratio ||
       h.mtp_position - h.mtp_blocks * h.compress_ratio >
           session.index_capacity_ ||
       h.hidden_rows > h.position || h.hidden_rows > options_.max_speculative ||
@@ -9269,8 +9306,8 @@ bool Executor::MtpForward(Session& session,
   if (session.continuation_hooks_)
     session.continuation_hooks_->BeforeWrite(
         true, pos, pos + n, session.mtp_.blocks,
-        pos + n > config().indexer_top_k ? (pos + n) / config().compress_ratio
-                                         : session.mtp_.blocks);
+        config().compress_ratio > 0 ? (pos + n) / config().compress_ratio
+                                    : session.mtp_.blocks);
   session.PreserveSnapshots(session.position_, session.mtp_.position);
   ++session.mutation_epoch_;
   session.mtp_.residual_valid = false;
@@ -9284,7 +9321,7 @@ bool Executor::MtpForward(Session& session,
   const auto& c = config();
   const bool sparse = pos + n > c.indexer_top_k;
   const auto complete = (pos + n) / c.compress_ratio;
-  const auto pool = sparse ? complete - session.mtp_.blocks : 0;
+  const auto pool = complete - session.mtp_.blocks;
   const auto graph_pool = n / c.compress_ratio + 1;
   const bool graph = output.trace == nullptr && hidden_source == nullptr &&
                      n <= kVecBatch && pool <= graph_pool &&
@@ -9321,8 +9358,7 @@ bool Executor::MtpForward(Session& session,
   }
   session.mtp_.position = pos + n;
   session.mtp_.residual_valid = !output.kv_only;
-  if (sparse)
-    session.mtp_.blocks = complete;
+  session.mtp_.blocks = complete;
   return true;
 }
 
@@ -9460,13 +9496,11 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
       return false;
     StoreRows(s_.ik, attn.index_k, n, c.indexer_head_dim,
               &session.control_->mtp_position, capacity, stream_);
-    if (pos + n > c.indexer_top_k) {
-      PoolIndexerBlocks(
-          attn.index_k, l.indexer_k_norm.f32(), attn.block_k,
-          &session.control_->mtp_blocks, &session.control_->mtp_position, n,
-          pool_grid, c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
-          c.rope_theta, c.rms_eps, capacity, stream_, attn.rope, yarn_);
-    }
+    PoolIndexerBlocks(
+        attn.index_k, l.indexer_k_norm.f32(), attn.block_k,
+        &session.control_->mtp_blocks, &session.control_->mtp_position, n,
+        pool_grid, c.compress_ratio, c.indexer_head_dim, c.rotary_dim,
+        c.rope_theta, c.rms_eps, capacity, stream_, attn.rope, yarn_);
     return true;
   }
   if (!l.attn_qkv.empty()) {

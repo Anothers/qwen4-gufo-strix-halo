@@ -30,7 +30,9 @@ ContinuationLayout::ContinuationLayout(const Config& c, bool mtp,
       !c.ssm_head_dim || !c.ssm_num_v_heads || !c.HcDim() || !c.vocab_size ||
       (mtp && !kept_rows))
     throw std::invalid_argument("invalid Flash-Next continuation geometry");
-  raw_capacity_ = std::min(context, std::max(c.indexer_top_k, ratio_ - 1));
+  // Every pass pools the indexer blocks it completes, so a frontier keeps at
+  // most one incomplete block of raw keys.
+  raw_capacity_ = std::min(context, std::max(ratio_ - 1, 1U));
   const auto add = [&](ContinuationPart part, std::size_t row,
                        std::size_t state, std::uint32_t layer = 0) {
     const auto id = static_cast<std::uint32_t>(components_.size() + 1);

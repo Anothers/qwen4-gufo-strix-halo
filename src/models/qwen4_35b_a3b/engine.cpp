@@ -1,4 +1,5 @@
 #include "src/models/qwen4_35b_a3b/engine.hpp"
+#include "src/runtime/speculative/numbered_lines.hpp"
 #include <chrono>
 #include <cstdio>
 namespace {
@@ -708,6 +709,7 @@ void Session::ResetDraftPolicy() {
   // A fully reused prompt can start decoding without SyncImpl. It still
   // starts a new request: do not inherit a copy cursor or widen its first step.
   lookup_.BeginRequest();
+  view_lookup_.BeginRequest();
   ResetThinkCloseCache();
   copy_rows_ = 0;
   copy_streak_ = 0;
@@ -739,6 +741,7 @@ void Session::ResetImpl(bool reuse_mtp) {
   tokens_.clear();
   ForgetDraftVocab();
   lookup_.Clear();
+  ClearLineView();
   ResetThinkCloseCache();
   cached_frontier_.Clear();
   hidden_base_ = 0;
@@ -978,6 +981,7 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   tokens_ = std::move(tokens);
   ForgetDraftVocab();
   lookup_.Restore(header.lookup);
+  ClearLineView();
   ResetThinkCloseCache();
   logits_ = std::move(logits);
   cached_frontier_.Clear();
@@ -1377,6 +1381,7 @@ bool Session::SyncImpl(
     return false;
   }
   lookup_.BeginRequest();
+  view_lookup_.BeginRequest();
   ResetThinkCloseCache();
   copy_rows_ = 0;
   copy_streak_ = 0;
@@ -1450,8 +1455,10 @@ struct Session::PendingDecode {
   bool planned_greedy{false};
   /// Trailing chain tokens copied by prompt lookup (after the MTP drafts).
   std::uint32_t lookup{0};
-  /// Committed index the copied tokens were taken from.
+  /// Committed index the copied tokens were taken from, or with lookup_view
+  /// the index in view_tokens_.
   std::size_t lookup_start{0};
+  bool lookup_view{false};
   /// Identical copy budget in isolated and batched execution; zero on the
   /// request's first speculative step.
   std::size_t lookup_cap{0};
@@ -1534,6 +1541,65 @@ std::size_t Session::SampledLookupSourceEnd() {
   return request_start;
 }
 
+void Session::ClearLineView() {
+  view_lookup_.Clear();
+  view_tokens_.clear();
+  view_scanned_ = 0;
+  view_last_ = -1;
+}
+
+void Session::ExtendLineView() {
+  // The prompt part of the history: answers are copied from the prompt.
+  const auto request_start = lookup_.Save().request_start;
+  const std::size_t end =
+      request_start == speculative::PromptLookup<>::kNoState
+          ? tokens_.size()
+          : std::min<std::size_t>(request_start, tokens_.size());
+  if (view_scanned_ > tokens_.size() ||
+      (view_scanned_ != 0 && tokens_[view_scanned_ - 1] != view_last_))
+    ClearLineView();
+  if (end <= view_scanned_)
+    return;
+  const auto& tokenizer = *model_->tokenizer_;
+  std::vector<tokenization::TokenId> range(tokens_.begin() + view_scanned_,
+                                           tokens_.begin() + end);
+  const auto blocks = speculative::StripNumberedLines(tokenizer.Decode(range));
+  for (const auto& block : blocks) {
+    for (const auto token :
+         tokenizer.Encode(block, {.parse_special_tokens = false}))
+      view_tokens_.push_back(static_cast<std::int32_t>(token));
+    view_tokens_.push_back(-1);
+  }
+  view_scanned_ = end;
+  view_last_ = tokens_[end - 1];
+  if (!blocks.empty())
+    view_lookup_.Extend(view_tokens_);
+}
+
+bool Session::AppendViewLookup(PendingDecode& pending, std::size_t start,
+                               bool stop_at_eos, std::size_t minimum) {
+  // A copy ends with its block (at the separator) or the copy budget.
+  const std::size_t room = pending.lookup_cap - pending.chain.size();
+  std::size_t available = 0;
+  while (available < room && start + available < view_tokens_.size() &&
+         view_tokens_[start + available] >= 0)
+    ++available;
+  if (available < minimum || available == 0)
+    return false;
+  std::size_t count = 0;
+  while (count < available) {
+    const std::int32_t token = view_tokens_[start + count++];
+    pending.chain.push_back(token);
+    if (stop_at_eos && model_->IsStopToken(token))
+      break;
+  }
+  pending.lookup = static_cast<std::uint32_t>(count);
+  pending.lookup_start = start;
+  pending.lookup_view = true;
+  pending.width = pending.chain.size();
+  return true;
+}
+
 bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
                            std::size_t minimum, bool require_resume,
                            bool long_match) {
@@ -1550,9 +1616,28 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
                        ? speculative::PromptLookup<>::kSampledMinMatch
                        : speculative::PromptLookup<>::kMinMatch,
                    require_resume);
+  // A greedy copy of numbered prompt lines finds them without their numbers;
+  // the longer match wins. Before any neural draft (chain = anchor), a view
+  // copy only resumes one: a diff copying numbered lines marks each line,
+  // and a fresh view match there displaced better MTP drafts.
+  bool view = false;
+  if (!pending.sampled && !view_tokens_.empty()) {
+    const auto viewed = view_lookup_.FindIn(
+        std::span<const std::int32_t>(view_tokens_), tokens_, pending.chain,
+        long_match ? speculative::PromptLookup<>::kSampledMinMatch
+                   : speculative::PromptLookup<>::kMinMatch,
+        [](std::size_t) { return true; },
+        require_resume || pending.chain.size() == 1);
+    if (viewed.length > match.length) {
+      match = viewed;
+      view = true;
+    }
+  }
   if (match.length == 0) {
     return false;
   }
+  if (view)
+    return AppendViewLookup(pending, match.start, stop_at_eos, minimum);
   // The newest suffix can run out of committed continuation immediately.
   // When another identical occurrence supplies a longer verified span, use
   // that one instead. Only the proposal changes; verification is unchanged.
@@ -1595,6 +1680,7 @@ bool Session::AppendLookup(PendingDecode& pending, bool stop_at_eos,
   }
   pending.lookup = static_cast<std::uint32_t>(count);
   pending.lookup_start = match.start;
+  pending.lookup_view = false;
   pending.width = pending.chain.size();
   return count != 0;
 }
@@ -2169,6 +2255,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // A request's first speculative step copies nothing (see
   // speculative::PromptLookup<>).
   pending->lookup_cap = lookup_.Step(base) ? cap : 0;
+  (void)view_lookup_.Step(base);
   if (pending->lookup_cap != 0) {
     if (sampled) {
       const std::size_t source_end = SampledLookupSourceEnd();
@@ -2182,6 +2269,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       }
     } else {
       lookup_.Extend(tokens_, false);
+      ExtendLineView();
     }
   }
   // A session decoding alone may verify a copy wider than the MTP
@@ -2899,8 +2987,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
   stats_.lookup += pending.lookup;
   stats_.lookup_accepted += keep - 1 - mtp_accepted;
   if (pending.lookup != 0) {
-    lookup_.Observe(pending.lookup_start, pending.lookup,
-                    keep - 1 - mtp_accepted);
+    (pending.lookup_view ? view_lookup_ : lookup_)
+        .Observe(pending.lookup_start, pending.lookup, keep - 1 - mtp_accepted);
     if (mtp_accepted == mtp_drafts)  // the copy was reached
       copy_trust_ = 0.7F * copy_trust_ +
                     0.3F * static_cast<float>(keep - 1 - mtp_accepted) /

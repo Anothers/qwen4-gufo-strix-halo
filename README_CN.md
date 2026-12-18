@@ -30,6 +30,14 @@
 
 > **质量校验**：纯 GPU 零 NPU · 无损 FP16 KV · `T=0` 21 题 `0/42` 逐位零漂移 · 34K 大海捞针 `3/3 PASS` · BF16 视觉 `PASS` · 全部定制 HIP 内核 `0 spill`。
 
+### 3. `W8`（`v1.1.0`）新增无损优化亮点
+
+- **带行号代码 Prompt Lookup 加速（`#2140`）**：自动剥离 `12: ` / `cat -n` / `12→` 等编码 Agent 行号前缀参与投机后缀匹配，带行号源码改写成功触发 `lookup_accepted` 加速（线上局部编辑 `decode 193.36 tok/s`）。
+- **`top_k=0` 全词表采样二分验证（`#2140`）**：用精确 `O(V)` 二分 `ProposalSupport` 替代每步 `O(V log V)` 全词表排序，`T=0.7, top_k=0` 采样实测单路 `133.57 tok/s`、四路 `182.82 tok/s`。
+- **深上下文与解码核函数升级（`#2088`）**：固定网格 `SelectScoreKernel`（`kSelectScoreGroups=128` 消除 524K 空 wave）、`side_stream_` 重叠 `IndexerDecodeFused`、chunk-first epilogue/MTP 网格、LDS `PenaltyArgmaxSpanKernel` 与 `2×16` sketch 几何——**32K 深上下文解码达 `133.21 tok/s`（PP `4,113.3 tok/s`）**，**`T0_21` 四路达 `221.45 tok/s`**（`0/42` 逐位零漂移）。
+- **4-token Indexer Block 提前池化（`#2151`，快照 `v21`）**：每轮提前池化已完成块，单份前缀缓存快照体积缩小约 **11–12 MiB**，跨预算复用耗时从 `2,176 ms → 590 ms` 且输出逐位一致。
+- **工具调用 JSON 约束修复（`#2141`）**：支持无闭合字面量的 JSON 工具调用语法。
+
 ---
 
 ## 为什么满挂 `220/220` LoRA？—— 质量收益与零损耗工程优化
