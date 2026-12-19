@@ -17,7 +17,7 @@ inline constexpr std::uint32_t kMaxMtpDraftTokens = 7;
 /// probability of a greedy draft, or the proposal probability q of a sampled
 /// one.
 inline constexpr float kMtpGateProbability = 0.85F;
-inline constexpr float kMtpSampledGateProbability = 0.95F;
+inline constexpr float kMtpSampledGateProbability = 0.80F;
 /// The greedy gate of a request decoding alone (no planned batch, no other
 /// request in the pass): its drafts and verification rows are cheap enough
 /// that proposals down to this probability still pay for themselves.

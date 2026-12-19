@@ -37,6 +37,7 @@
 - **深上下文与解码核函数升级（`#2088`）**：固定网格 `SelectScoreKernel`（`kSelectScoreGroups=128` 消除 524K 空 wave）、`side_stream_` 重叠 `IndexerDecodeFused`、chunk-first epilogue/MTP 网格、LDS `PenaltyArgmaxSpanKernel` 与 `2×16` sketch 几何——**32K 深上下文解码达 `133.21 tok/s`（PP `4,113.3 tok/s`）**，**`T0_21` 四路达 `221.45 tok/s`**（`0/42` 逐位零漂移）。
 - **4-token Indexer Block 提前池化（`#2151`，快照 `v21`）**：每轮提前池化已完成块，单份前缀缓存快照体积缩小约 **11–12 MiB**，跨预算复用耗时从 `2,176 ms → 590 ms` 且输出逐位一致。
 - **工具调用 JSON 约束修复（`#2141`）**：支持无闭合字面量的 JSON 工具调用语法。
+- **采样 MTP 停链门控调优（`v1.1.1` / `W9`）**：将 `kMtpSampledGateProbability` 从 `0.95` 下调至 **`0.80`**（`greedy` 分支不动，继续走 ICLR 2025 精确联合块验证 `VerifyMtpBlock`），**5 项 `T=1.0` 测试全部上涨、均值 `+4.97%`**（真实高思编程 `ThinkCode_T1` **`+7.78%`**，`107.34 → 115.69 tok/s`；`Golden_T1_High` 单路 **`+5.18%`** / 四路 **`+3.13%`**；`Sampled_T1_Off` 单路 **`+4.65%`** / 四路 **`+4.12%`**）。
 
 ---
 

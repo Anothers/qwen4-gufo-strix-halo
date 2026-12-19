@@ -42,6 +42,7 @@ High-throughput **pure-GPU (no NPU)** ROCm/HIP kernel, scheduler, and LoRA optim
 - **Deep-Context & Decode Kernel Upgrades (`#2088`)**: Fixed-grid `SelectScoreKernel` (`kSelectScoreGroups=128`), side-stream overlapped `IndexerDecodeFused`, chunk-first epilogue/MTP grids, LDS `PenaltyArgmaxSpanKernel`, and `2×16` sketch wave geometry — **`32K` deep-context decode reaches `133.21 tok/s`** (`PP 4,113.3 tok/s`) and **`T0_21 C4` reaches `221.45 tok/s`** (`0/42` bit-exact).
 - **Eager 4-Token Indexer Block Pooling (`#2151`, Snapshot Payload `v21`)**: Pools completed indexer blocks on every pass (before the 2,048-token budget too), shrinking each prefix checkpoint by **~11–12 MiB** with bit-identical post-budget cache hits (`2,176 ms → 590 ms`).
 - **Tool-Call JSON Constraint Fix (`#2141`)**: Allows JSON tool-call syntax without requiring a closing literal.
+- **Sampled MTP Draft Gate Tuning (`v1.1.1` / `W9`)**: Lowered `kMtpSampledGateProbability` from `0.95` → `0.80` (`greedy` unchanged, still exact under ICLR 2025 `VerifyMtpBlock`), delivering **`+4.97%` mean `T=1.0` speedup across 5 suites** (`ThinkCode_T1` **`+7.78%`**, `107.34 → 115.69 tok/s`; `Golden_T1_High` C1 **`+5.18%`** / C4 **`+3.13%`**; `Sampled_T1_Off` C1 **`+4.65%`** / C4 **`+4.12%`**).
 
 ---
 
